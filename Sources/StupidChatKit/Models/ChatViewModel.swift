@@ -1624,6 +1624,14 @@ public class ChatViewModel: ObservableObject {
         user.avatarURL
     }
 
+    /// Who a typing name is, for the typing row's avatar: the newest loaded message from someone else by that name,
+    /// or the other person in a one-to-one chat. Typing reports only names, so `nil` leaves the initials.
+    func typingUser(named name: String) -> ChatUser? {
+        if let sender = messages.last(where: { !$0.isOwn && $0.sender.name == name })?.sender { return sender }
+        guard let avatarUserId else { return nil }
+        return ChatUser(id: avatarUserId, name: name, avatarURL: avatarURL)
+    }
+
     // MARK: Links
 
     /// A link to the message to share, offered as Copy Link; `nil` when the network has none.
