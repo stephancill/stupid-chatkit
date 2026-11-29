@@ -1544,7 +1544,7 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
     private static let activityIconWidth: CGFloat = 20
     private static let activityIconGap: CGFloat = 8
 
-    /// An activity as a plain row spanning the message: its symbol (a spinner while it runs), its title on one line, a
+    /// An activity as a plain row spanning the message: its symbol, its title on one line (glimmering while it runs), a
     /// warning when it failed and a chevron when it opens. Open, a group lists its steps under it, indented past the
     /// symbol, and a step shows its detail in a rounded box. `key` names its open state: the embed's index, and for a
     /// step its group's key and position.
@@ -1555,25 +1555,18 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
         let font = UIFont.preferredFont(forTextStyle: isGroupRow ? .subheadline : .footnote)
         let symbolConfiguration = UIImage.SymbolConfiguration(font: font, scale: .medium)
 
-        let icon: UIView
-        if activity.state == .running {
-            let spinner = UIActivityIndicatorView(style: .medium)
-            spinner.transform = CGAffineTransform(scaleX: 0.75, y: 0.75)
-            spinner.startAnimating()
-            icon = spinner
-        } else {
-            let image = UIImageView(image: UIImage(systemName: activity.systemImage, withConfiguration: symbolConfiguration))
-            image.tintColor = .secondaryLabel
-            image.contentMode = .center
-            icon = image
-        }
+        let isRunning = activity.state == .running
+        let icon = UIImageView(image: UIImage(systemName: activity.systemImage, withConfiguration: symbolConfiguration))
+        // A running row is drawn in the label color under the glimmer's mask, which dims it between sweeps.
+        icon.tintColor = isRunning ? .label : .secondaryLabel
+        icon.contentMode = .center
         icon.translatesAutoresizingMaskIntoConstraints = false
         icon.widthAnchor.constraint(equalToConstant: Self.activityIconWidth).isActive = true
 
         let title = UILabel()
         title.font = font
         title.adjustsFontForContentSizeCategory = true
-        title.textColor = .secondaryLabel
+        title.textColor = isRunning ? .label : .secondaryLabel
         title.text = activity.title
         title.lineBreakMode = .byTruncatingTail
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -1598,7 +1591,8 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
         filler.setContentHuggingPriority(.init(1), for: .horizontal)
         filler.setContentCompressionResistancePriority(.init(1), for: .horizontal)
         headerViews.append(filler)
-        let header = UIStackView(arrangedSubviews: headerViews)
+        let header = ChatGlimmerStackView(arrangedSubviews: headerViews)
+        header.isGlimmering = isRunning
         header.axis = .horizontal
         header.alignment = .center
         header.spacing = 6
@@ -2229,5 +2223,65 @@ final class ChatMediaImageCache {
         }
         loading[url] = task
         return await task.value
+    }
+}
+
+/// A row that glimmers while its work runs: dimmed, with a band of full brightness sweeping across it every couple of
+/// seconds. With Reduce Motion it stays dimmed.
+final class ChatGlimmerStackView: UIStackView {
+    var isGlimmering = false {
+        didSet { updateGlimmer() }
+    }
+
+    private let gradient = CAGradientLayer()
+    private static let dim = UIColor.white.withAlphaComponent(0.4).cgColor
+    private static let bright = UIColor.white.cgColor
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        guard isGlimmering else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        gradient.frame = glimmerFrame
+        CATransaction.commit()
+    }
+
+    /// Up to the end of the content, so the band crosses the text rather than the empty end of the row. The mask hides
+    /// what lies past it, which is only the row's filler.
+    private var glimmerFrame: CGRect {
+        let contentEnd = arrangedSubviews.filter { !$0.isHidden && $0.intrinsicContentSize.width != UIView.noIntrinsicMetric }
+            .map(\.frame.maxX).max() ?? bounds.width
+        return CGRect(x: 0, y: 0, width: min(bounds.width, contentEnd), height: bounds.height)
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        // Animations are removed while a view is off screen, such as a cell scrolled away.
+        updateGlimmer()
+    }
+
+    private func updateGlimmer() {
+        guard isGlimmering else {
+            layer.mask = nil
+            gradient.removeAllAnimations()
+            return
+        }
+        gradient.colors = [Self.dim, Self.bright, Self.dim]
+        gradient.startPoint = CGPoint(x: 0, y: 0.5)
+        gradient.endPoint = CGPoint(x: 1, y: 0.5)
+        gradient.locations = [-0.3, -0.15, 0]
+        gradient.frame = glimmerFrame
+        layer.mask = gradient
+        guard window != nil, !UIAccessibility.isReduceMotionEnabled, gradient.animation(forKey: "glimmer") == nil else { return }
+        let sweep = CABasicAnimation(keyPath: "locations")
+        sweep.fromValue = [-0.3, -0.15, 0]
+        sweep.toValue = [1, 1.15, 1.3]
+        sweep.duration = 1.1
+        sweep.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        let cycle = CAAnimationGroup()
+        cycle.animations = [sweep]
+        cycle.duration = 2.2
+        cycle.repeatCount = .infinity
+        gradient.add(cycle, forKey: "glimmer")
     }
 }

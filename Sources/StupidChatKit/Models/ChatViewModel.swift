@@ -141,8 +141,8 @@ public enum ChatEmbed: Hashable, Sendable {
     case activity(ChatActivity)
 }
 
-/// A step of work (`ChatEmbed.activity`), drawn as a plain row: a symbol, or a spinner while it runs, a title on one
-/// line, a warning when it failed, and a chevron when it opens. Tapping opens `link`, or opens the row to show
+/// A step of work (`ChatEmbed.activity`), drawn as a plain row: a symbol and a title on one line, glimmering while it
+/// runs, a warning when it failed, and a chevron when it opens. Tapping opens `link`, or opens the row to show
 /// `steps` (a group, such as "Read 2 files, ran a command") as rows of their own, or `detail` under the title.
 public struct ChatActivity: Hashable, Sendable {
     public enum State: Hashable, Sendable {
