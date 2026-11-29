@@ -136,6 +136,33 @@ public enum ChatEmbed: Hashable, Sendable {
     /// A post from a social network, drawn as a post rather than a link: its author, the text in full, its media and
     /// the post it quotes.
     case post(ChatPost)
+    /// A step of work, such as an assistant's thinking or a tool it ran, drawn as a compact chip. A message whose
+    /// only content is activities goes without a bubble or time: its chips stand in the chat on their own.
+    case activity(ChatActivity)
+}
+
+/// A step of work shown as a chip (`ChatEmbed.activity`): a symbol, or a spinner while it runs, and a title on one
+/// line. Tapping a chip with `detail` opens it to show the detail under the title; one with `link` opens the link.
+public struct ChatActivity: Hashable, Sendable {
+    public enum State: Hashable, Sendable {
+        case running
+        case done
+        case failed
+    }
+
+    public let title: String
+    public let systemImage: String
+    public let detail: String?
+    public let state: State
+    public let link: URL?
+
+    public init(title: String, systemImage: String, detail: String? = nil, state: State = .done, link: URL? = nil) {
+        self.title = title
+        self.systemImage = systemImage
+        self.detail = detail
+        self.state = state
+        self.link = link
+    }
 }
 
 /// A social network post shared into a chat (`ChatEmbed.post`).
@@ -359,6 +386,7 @@ public struct ChatMessage: Hashable, Identifiable, Sendable {
             case let .audio(_, title, _, _, _, _): return title
             case let .post(post): return post.summary
             case let .pending(title): return title
+            case let .activity(activity): return activity.title
             }
         }
         return "Attachment"
@@ -1594,6 +1622,8 @@ public class ChatViewModel: ObservableObject {
             return sticker.label
         case let .pending(title):
             return title
+        case let .activity(activity):
+            return activity.title
         case nil:
             return "Message"
         }
@@ -1831,6 +1861,7 @@ public class ChatViewModel: ObservableObject {
             case let .image(_, _, alt, _, _): parts.append(alt ?? "")
             case let .file(_, filename, subtitle, _): parts += [filename, subtitle ?? ""]
             case let .sticker(sticker): parts.append(sticker.alt ?? "")
+            case let .activity(activity): parts += [activity.title, activity.detail ?? ""]
             case .pending, .video, .voice: break
             }
         }

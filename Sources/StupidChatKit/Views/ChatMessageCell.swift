@@ -290,7 +290,7 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
 
     /// Whether a long press here lifts the message: on the bubble, not on its reaction chips, which have their own menu.
     func isFocusTarget(at point: CGPoint) -> Bool {
-        guard !bubble.isHidden, bubble.frame.contains(point) else { return false }
+        guard !bubble.isHidden, !isActivityRow, bubble.frame.contains(point) else { return false }
         return !isOnReactions(at: point)
     }
 
@@ -370,6 +370,8 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
     /// The emoji each chip's long-press menu describes.
     private var chipEmojis: [ObjectIdentifier: (emoji: String, chip: UIView)] = [:]
     private var isOwn = false
+    /// A message of activity chips only, drawn without a bubble or time.
+    private var isActivityRow = false
     /// The sender's color, which link and file embeds take on in incoming bubbles, as in Telegram.
     private var accent = UIColor.systemBlue
     /// The row and status last shown, so a reconfigure can animate the change. Keyed by the row rather than the
@@ -742,7 +744,11 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
         NSLayoutConstraint.activate(layout.isOwn ? ownConstraints : incomingConstraints)
         // A sticker on its own goes without a bubble, as in Telegram.
         let isSticker = !message.isDeleted && body == nil && embeds.count == 1 && { if case .sticker = embeds[0] { true } else { false } }()
-        bubble.backgroundColor = isSticker ? .clear : layout.isOwn ? .systemBlue : .secondarySystemBackground
+        isActivityRow = !message.isDeleted && body == nil && !embeds.isEmpty && embeds.allSatisfy(Self.isActivity)
+        bubble.backgroundColor = isSticker || isActivityRow ? .clear : layout.isOwn ? .systemBlue : .secondarySystemBackground
+        embedsStack.alignment = isActivityRow ? .leading : .fill
+        timeLabel.isHidden = isActivityRow
+        statusSlot.isHidden = isActivityRow
         let accent = ChatUserColor.color(for: message.sender.id)
         self.accent = accent
 
@@ -815,7 +821,12 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
             mediaStack.addArrangedSubview(makeView(for: embed, index: index))
         }
         for (index, embed) in embeds.enumerated() where !Self.isMedia(embed) {
-            embedsStack.addArrangedSubview(makeView(for: embed, index: index))
+            let view = makeView(for: embed, index: index)
+            embedsStack.addArrangedSubview(view)
+            // An open chip spans the row, so its detail wraps at the row's width.
+            if case let .activity(activity) = embed, activity.detail != nil, actions.isEmbedExpanded(index) {
+                view.widthAnchor.constraint(equalTo: embedsStack.widthAnchor).isActive = true
+            }
         }
         embedsStack.isHidden = otherEmbeds == 0
         configureReactions(reactions, messageId: message.id)
@@ -828,13 +839,15 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
         // its transcript, needs the time on a line of its own.
         let isLoneVoice = text == nil && reactions.isEmpty && embeds.count == 1 && embeds.allSatisfy(Self.fitsContent)
             && !embeds.contains(where: showsTextUnder)
-        timeSpacer.isHidden = (text != nil && endsWithText) || !reactions.isEmpty || !hasContent || isLoneVoice
+        timeSpacer.isHidden = (text != nil && endsWithText) || !reactions.isEmpty || !hasContent || isLoneVoice || isActivityRow
         headerStack.isHidden = !hasHeader
         mediaStack.isHidden = !hasMedia
         contentStack.isHidden = !hasContent
         headerStack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 7, leading: 12, bottom: hasMedia ? 6 : hasContent ? 4 : 7, trailing: 12)
         mediaStack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: hasHeader ? 0 : 2, leading: 2, bottom: hasContent ? 0 : 2, trailing: 2)
-        contentStack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: hasMedia ? 6 : hasHeader ? 0 : 7, leading: 12, bottom: 7, trailing: 12)
+        contentStack.directionalLayoutMargins = isActivityRow
+            ? NSDirectionalEdgeInsets(top: hasHeader ? 0 : 1, leading: 0, bottom: 1, trailing: 0)
+            : NSDirectionalEdgeInsets(top: hasMedia ? 6 : hasHeader ? 0 : 7, leading: 12, bottom: 7, trailing: 12)
         // Images follow the bubble's corners where they touch its edge, and meet text with square corners.
         let images = mediaStack.arrangedSubviews
         for (index, image) in images.enumerated() {
@@ -869,6 +882,11 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
             for (label, inset) in postTextLabels {
                 label.preferredMaxLayoutWidth = max(0, bubbleWidth.constant - 24 - inset)
             }
+        }
+        if isActivityRow {
+            // The bubble is invisible: it takes the widest a bubble may be, and the chips size themselves inside it.
+            bubbleWidth.constant = Self.maxContentWidth(availableWidth: availableWidth, isOwn: layout.isOwn) + 24
+            return
         }
         if hasMedia {
             // The images set the width, as in Telegram; a longer name, caption or button wraps or truncates.
@@ -1376,6 +1394,8 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
             return messageCard(title: title, text: text, link: link, index: index)
         case let .post(post):
             return postCard(post, index: index)
+        case let .activity(activity):
+            return activityChip(activity, index: index)
         case let .video(url, posterURL, aspectRatio, duration, isGIF):
             let video = ChatVideoView(url: url, duration: duration, isGIF: isGIF)
             Self.sizeAsMedia(video, aspectRatio: aspectRatio)
@@ -1422,6 +1442,10 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
     /// taking the widest a bubble may be.
     private static func fitsContent(_ embed: ChatEmbed) -> Bool {
         if case .voice = embed { true } else { false }
+    }
+
+    private static func isActivity(_ embed: ChatEmbed) -> Bool {
+        if case .activity = embed { true } else { false }
     }
 
     /// Photos, videos and stickers fill the bubble's media area; other embeds sit under the text.
@@ -1521,6 +1545,93 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
 
     private static func tileRatio(_ embed: ChatEmbed) -> CGFloat {
         CGFloat(min(max(aspectRatio(of: embed) ?? 4 / 3, 1), 2))
+    }
+
+    /// An activity as a chip: its symbol (a spinner while it runs, a warning when it failed), its title on one line
+    /// and, when it has detail, a chevron. Tapped, it opens to show the detail under the title, or opens its link.
+    private func activityChip(_ activity: ChatActivity, index: Int) -> UIView {
+        let canExpand = activity.detail != nil && activity.link == nil
+        let isExpanded = canExpand && actions.isEmbedExpanded(index)
+        let font = UIFont.preferredFont(forTextStyle: .footnote)
+        let symbolConfiguration = UIImage.SymbolConfiguration(font: font, scale: .small)
+
+        let icon: UIView
+        if activity.state == .running {
+            let spinner = UIActivityIndicatorView(style: .medium)
+            spinner.transform = CGAffineTransform(scaleX: 0.7, y: 0.7)
+            spinner.startAnimating()
+            icon = spinner
+        } else {
+            let image = UIImageView(image: UIImage(systemName: activity.state == .failed ? "exclamationmark.triangle" : activity.systemImage, withConfiguration: symbolConfiguration))
+            image.tintColor = activity.state == .failed ? .systemRed : .secondaryLabel
+            image.contentMode = .center
+            icon = image
+        }
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            icon.widthAnchor.constraint(equalToConstant: 16),
+            icon.heightAnchor.constraint(equalToConstant: 16),
+        ])
+
+        let title = UILabel()
+        title.font = font
+        title.adjustsFontForContentSizeCategory = true
+        title.textColor = .secondaryLabel
+        title.text = activity.title
+        title.lineBreakMode = .byTruncatingTail
+        title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        var headerViews: [UIView] = [icon, title]
+        if canExpand || activity.link != nil {
+            let chevron = UIImageView(image: UIImage(systemName: isExpanded ? "chevron.down" : "chevron.right", withConfiguration: UIImage.SymbolConfiguration(font: font, scale: .small)))
+            chevron.tintColor = .tertiaryLabel
+            chevron.setContentCompressionResistancePriority(.required, for: .horizontal)
+            chevron.setContentHuggingPriority(.required, for: .horizontal)
+            headerViews.append(chevron)
+        }
+        let header = UIStackView(arrangedSubviews: headerViews)
+        header.axis = .horizontal
+        header.alignment = .center
+        header.spacing = 6
+
+        let chip = UIStackView(arrangedSubviews: [header])
+        chip.axis = .vertical
+        chip.alignment = .fill
+        chip.spacing = 6
+        chip.isLayoutMarginsRelativeArrangement = true
+        chip.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10)
+        chip.backgroundColor = .tertiarySystemFill
+        chip.layer.cornerRadius = 14
+        chip.layer.cornerCurve = .continuous
+
+        if isExpanded, let detail = activity.detail {
+            let label = UILabel()
+            label.font = font
+            label.adjustsFontForContentSizeCategory = true
+            label.textColor = .label
+            label.numberOfLines = 0
+            label.text = detail
+            chip.addArrangedSubview(label)
+            // The chip spans the row (see `configure`); its margins are 20 points against the bubble's usual 24.
+            postTextLabels.append((label, -4))
+        }
+
+        chip.isAccessibilityElement = true
+        chip.accessibilityLabel = isExpanded ? [activity.title, activity.detail].compactMap(\.self).joined(separator: ", ") : activity.title
+        chip.accessibilityValue = switch activity.state {
+        case .running: "In progress"
+        case .failed: "Failed"
+        case .done: nil
+        }
+        if let link = activity.link {
+            chip.accessibilityTraits = .button
+            chip.addGestureRecognizer(ChatLinkTapGesture(link: link))
+        } else if canExpand {
+            chip.accessibilityTraits = .button
+            chip.accessibilityHint = isExpanded ? "Hides the details" : "Shows the details"
+            chip.addGestureRecognizer(ChatActionTapGesture { [weak self] in self?.actions.toggleEmbed(index) })
+        }
+        return chip
     }
 
     /// A message from elsewhere, drawn like a reply quote: who sent it where, then its text, three lines until
