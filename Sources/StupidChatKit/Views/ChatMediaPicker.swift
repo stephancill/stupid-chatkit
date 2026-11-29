@@ -60,7 +60,9 @@ final class ChatMediaPicker: UIViewController, UICollectionViewDataSource, UICol
     }
 
     @available(*, unavailable)
-    required init?(coder _: NSCoder) { fatalError() }
+    required init?(coder _: NSCoder) {
+        fatalError()
+    }
 
     deinit {
         PHPhotoLibrary.shared().unregisterChangeObserver(self)
@@ -406,7 +408,9 @@ private final class ChatMediaPickerCell: UICollectionViewCell {
     }
 
     @available(*, unavailable)
-    required init?(coder _: NSCoder) { fatalError() }
+    required init?(coder _: NSCoder) {
+        fatalError()
+    }
 
     override func prepareForReuse() {
         super.prepareForReuse()

@@ -93,9 +93,10 @@ final class ChatUnreadDividerCell: UICollectionViewListCell {
     }
 }
 
-/// Others typing, as the last row: an incoming bubble with three pulsing dots, like Messages. Chats that head
-/// bubbles with names say who above it.
+/// Others typing, as the last row: an incoming bubble with three pulsing dots, like Messages, beside the first
+/// typer's avatar where a message's sits. Chats that head bubbles with names say who above it.
 final class ChatTypingCell: UICollectionViewListCell {
+    private let avatarView = ChatAvatarView()
     private let nameLabel = UILabel()
     private let bubble = UIView()
     private let dots = (0 ..< 3).map { _ in UIView() }
@@ -125,7 +126,14 @@ final class ChatTypingCell: UICollectionViewListCell {
         column.spacing = 3
         column.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(column)
+        avatarView.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(avatarView)
         NSLayoutConstraint.activate([
+            // Where a message's avatar sits: beside the bubble's bottom.
+            avatarView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 8),
+            avatarView.bottomAnchor.constraint(equalTo: bubble.bottomAnchor),
+            avatarView.widthAnchor.constraint(equalToConstant: 34),
+            avatarView.heightAnchor.constraint(equalToConstant: 34),
             dotRow.centerXAnchor.constraint(equalTo: bubble.centerXAnchor),
             dotRow.centerYAnchor.constraint(equalTo: bubble.centerYAnchor),
             bubble.widthAnchor.constraint(equalToConstant: 60),
@@ -144,7 +152,13 @@ final class ChatTypingCell: UICollectionViewListCell {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(names: [String], showsNames: Bool) {
+    /// `user` is the first typer as their messages show them (`ChatViewModel.typingUser(named:)`), when known.
+    func configure(names: [String], user: ChatUser?, avatarURL: URL?, showsNames: Bool) {
+        if let first = names.first {
+            avatarView.configure(name: ChatRedaction.name(first), color: ChatUserColor.color(for: user?.id ?? first), url: avatarURL)
+        } else {
+            avatarView.reset()
+        }
         let names = names.map { ChatRedaction.name($0) }
         let who = switch names.count {
         case 0: ""

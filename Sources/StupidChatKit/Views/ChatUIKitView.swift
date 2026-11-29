@@ -390,7 +390,8 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
         let dividerRegistration = UICollectionView.CellRegistration<ChatUnreadDividerCell, Item> { _, _, _ in }
         let typingRegistration = UICollectionView.CellRegistration<ChatTypingCell, Item> { [weak self] cell, _, _ in
             guard let self else { return }
-            cell.configure(names: typingNames, showsNames: viewModel.showsSenderNames)
+            let user = typingNames.first.flatMap { self.viewModel.typingUser(named: $0) }
+            cell.configure(names: typingNames, user: user, avatarURL: user.flatMap { self.viewModel.avatarURL(for: $0) }, showsNames: viewModel.showsSenderNames)
         }
         dataSource = UICollectionViewDiffableDataSource(collectionView: collectionView) { collectionView, indexPath, item in
             switch item {

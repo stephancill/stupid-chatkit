@@ -54,6 +54,24 @@ final class ChatTypingRowTests: XCTestCase {
         XCTAssertEqual(itemCount(list), 1)
     }
 
+    /// The typing row's avatar is the typer's from their newest message, or the one-to-one chat's person's.
+    func testTypingUserComesFromMessagesOrTheChatsPerson() throws {
+        let (viewModel, _) = try openChat()
+        let photo = URL(string: "https://example.com/ana.jpg")
+        viewModel.publish(history: [
+            ChatMessage(id: "1", sender: ChatUser(id: "ana", name: "Ana", avatarURL: nil), timestamp: Date(), text: "Hi", isOwn: false),
+            ChatMessage(id: "2", sender: ChatUser(id: "ana", name: "Ana", avatarURL: photo), timestamp: Date(), text: "Hi", isOwn: false),
+            ChatMessage(id: "3", sender: ChatUser(id: "me", name: "Bo", avatarURL: nil), timestamp: Date(), text: "Hi", isOwn: true),
+        ], reactions: [:])
+        XCTAssertEqual(viewModel.typingUser(named: "Ana")?.avatarURL, photo)
+        XCTAssertNil(viewModel.typingUser(named: "Bo"), "the user's own messages named the typer")
+
+        viewModel.avatarUserId = "cy"
+        viewModel.avatarURL = URL(string: "https://example.com/cy.jpg")
+        XCTAssertEqual(viewModel.typingUser(named: "Cy")?.id, "cy")
+        XCTAssertEqual(viewModel.typingUser(named: "Cy")?.avatarURL, viewModel.avatarURL)
+    }
+
     /// A chat with nothing to load.
     final class QuietChat: ChatViewModel {
         override func connect() async {}
