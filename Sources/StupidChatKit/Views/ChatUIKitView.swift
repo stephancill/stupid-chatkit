@@ -12,17 +12,24 @@ struct ChatUIKitView: UIViewControllerRepresentable {
     var showProfile: (ChatUser) -> Void = { _ in }
     /// Escape was pressed in the composer.
     var goBack: () -> Void = {}
+    /// `chatBottomInset`: added to the bottom safe area, which the composer (through the keyboard layout guide) and
+    /// the list's insets follow.
+    var bottomInset: CGFloat = 0
 
     func makeUIViewController(context _: Context) -> ChatViewController {
         let controller = ChatViewController(viewModel: viewModel)
         controller.showProfile = showProfile
         controller.goBack = goBack
+        controller.additionalSafeAreaInsets.bottom = bottomInset
         return controller
     }
 
     func updateUIViewController(_ controller: ChatViewController, context _: Context) {
         controller.showProfile = showProfile
         controller.goBack = goBack
+        if controller.additionalSafeAreaInsets.bottom != bottomInset {
+            controller.additionalSafeAreaInsets.bottom = bottomInset
+        }
     }
 }
 

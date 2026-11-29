@@ -126,6 +126,14 @@ ChatKit.openChatMedia = { gallery in MyMediaViewer.present(gallery) }
 ChatKit.store = try ChatStore(url: myGroupContainer.appending(path: "chat-store.sqlite"), darwinNotificationName: "my.app.chatStore")
 ```
 
+An app that keeps a bar of its own at the bottom of every screen, such as a mini player or a minimized browser, tells the chat its height, since the chat screen is full-bleed and doesn't follow `safeAreaInset`:
+
+```swift
+RootView()
+    .safeAreaInset(edge: .bottom, spacing: 0) { if showsBar { MyBar() } }
+    .environment(\.chatBottomInset, showsBar ? 52 : 0)
+```
+
 For a Chats list, define your destination type (your id for a chat on any network), conform each network to `ChatListProvider`, and drive your list with `ChatListViewModel<Destination>(sources:)`. `Examples/ChatKitExample` is a small example and stupid social's `ChatsView` a full one.
 
 ## Example

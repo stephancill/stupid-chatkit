@@ -3,6 +3,13 @@ import UIKit
 
 /// The shared chat screen: the UIKit chat full-bleed under a transparent bar, with the title in a floating
 /// pill. It connects while visible and again when the app becomes active.
+public extension EnvironmentValues {
+    /// Space at the bottom of the chat screen that the app covers with a bar of its own, such as a minimized player
+    /// or browser: the composer and the messages end above it. The chat is full-bleed, so it doesn't follow the app's
+    /// `safeAreaInset`; set this beside it.
+    @Entry var chatBottomInset: CGFloat = 0
+}
+
 public struct ChatView: View {
     @ObservedObject var viewModel: ChatViewModel
     /// Tapping the title pill, such as to list members; `nil` leaves the pill inert.
@@ -19,6 +26,7 @@ public struct ChatView: View {
     }
 
     @AppStorage(ChatRedaction.defaultsKey) private var redactionEnabled = false
+    @Environment(\.chatBottomInset) private var bottomInset
     @Environment(\.dismiss) private var dismiss
 
     /// Like the feed, "Redact names" hides people's names: the title of a chat named for people, and an
@@ -66,7 +74,7 @@ public struct ChatView: View {
     }
 
     public var body: some View {
-        ChatUIKitView(viewModel: viewModel, showProfile: showProfile, goBack: { dismiss() })
+        ChatUIKitView(viewModel: viewModel, showProfile: showProfile, goBack: { dismiss() }, bottomInset: bottomInset)
             .ignoresSafeArea(.keyboard)
             // Full-bleed under the bar and home indicator; the list insets itself from the safe area.
             .ignoresSafeArea(edges: [.top, .bottom])
