@@ -370,7 +370,7 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
     /// The emoji each chip's long-press menu describes.
     private var chipEmojis: [ObjectIdentifier: (emoji: String, chip: UIView)] = [:]
     private var isOwn = false
-    /// A message of activity chips only, drawn without a bubble or time.
+    /// A message of activities only, drawn without a bubble or time.
     private var isActivityRow = false
     /// The sender's color, which link and file embeds take on in incoming bubbles, as in Telegram.
     private var accent = UIColor.systemBlue
@@ -746,7 +746,6 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
         let isSticker = !message.isDeleted && body == nil && embeds.count == 1 && { if case .sticker = embeds[0] { true } else { false } }()
         isActivityRow = !message.isDeleted && body == nil && !embeds.isEmpty && embeds.allSatisfy(Self.isActivity)
         bubble.backgroundColor = isSticker || isActivityRow ? .clear : layout.isOwn ? .systemBlue : .secondarySystemBackground
-        embedsStack.alignment = isActivityRow ? .leading : .fill
         timeLabel.isHidden = isActivityRow
         statusSlot.isHidden = isActivityRow
         let accent = ChatUserColor.color(for: message.sender.id)
@@ -821,12 +820,7 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
             mediaStack.addArrangedSubview(makeView(for: embed, index: index))
         }
         for (index, embed) in embeds.enumerated() where !Self.isMedia(embed) {
-            let view = makeView(for: embed, index: index)
-            embedsStack.addArrangedSubview(view)
-            // An open chip spans the row, so its detail wraps at the row's width.
-            if case let .activity(activity) = embed, activity.detail != nil, actions.isEmbedExpanded(index) {
-                view.widthAnchor.constraint(equalTo: embedsStack.widthAnchor).isActive = true
-            }
+            embedsStack.addArrangedSubview(makeView(for: embed, index: index))
         }
         embedsStack.isHidden = otherEmbeds == 0
         configureReactions(reactions, messageId: message.id)
@@ -1395,7 +1389,7 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
         case let .post(post):
             return postCard(post, index: index)
         case let .activity(activity):
-            return activityChip(activity, index: index)
+            return activityView(activity, key: index, indent: 0)
         case let .video(url, posterURL, aspectRatio, duration, isGIF):
             let video = ChatVideoView(url: url, duration: duration, isGIF: isGIF)
             Self.sizeAsMedia(video, aspectRatio: aspectRatio)
@@ -1547,31 +1541,34 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
         CGFloat(min(max(aspectRatio(of: embed) ?? 4 / 3, 1), 2))
     }
 
-    /// An activity as a chip: its symbol (a spinner while it runs, a warning when it failed), its title on one line
-    /// and, when it has detail, a chevron. Tapped, it opens to show the detail under the title, or opens its link.
-    private func activityChip(_ activity: ChatActivity, index: Int) -> UIView {
-        let canExpand = activity.detail != nil && activity.link == nil
-        let isExpanded = canExpand && actions.isEmbedExpanded(index)
-        let font = UIFont.preferredFont(forTextStyle: .footnote)
-        let symbolConfiguration = UIImage.SymbolConfiguration(font: font, scale: .small)
+    private static let activityIconWidth: CGFloat = 20
+    private static let activityIconGap: CGFloat = 8
+
+    /// An activity as a plain row spanning the message: its symbol (a spinner while it runs), its title on one line, a
+    /// warning when it failed and a chevron when it opens. Open, a group lists its steps under it, indented past the
+    /// symbol, and a step shows its detail in a rounded box. `key` names its open state: the embed's index, and for a
+    /// step its group's key and position.
+    private func activityView(_ activity: ChatActivity, key: Int, indent: CGFloat) -> UIView {
+        let opens = activity.link == nil && (!activity.steps.isEmpty || activity.detail != nil)
+        let isExpanded = opens && actions.isEmbedExpanded(key)
+        let isGroupRow = indent == 0
+        let font = UIFont.preferredFont(forTextStyle: isGroupRow ? .subheadline : .footnote)
+        let symbolConfiguration = UIImage.SymbolConfiguration(font: font, scale: .medium)
 
         let icon: UIView
         if activity.state == .running {
             let spinner = UIActivityIndicatorView(style: .medium)
-            spinner.transform = CGAffineTransform(scaleX: 0.7, y: 0.7)
+            spinner.transform = CGAffineTransform(scaleX: 0.75, y: 0.75)
             spinner.startAnimating()
             icon = spinner
         } else {
-            let image = UIImageView(image: UIImage(systemName: activity.state == .failed ? "exclamationmark.triangle" : activity.systemImage, withConfiguration: symbolConfiguration))
-            image.tintColor = activity.state == .failed ? .systemRed : .secondaryLabel
+            let image = UIImageView(image: UIImage(systemName: activity.systemImage, withConfiguration: symbolConfiguration))
+            image.tintColor = .secondaryLabel
             image.contentMode = .center
             icon = image
         }
         icon.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            icon.widthAnchor.constraint(equalToConstant: 16),
-            icon.heightAnchor.constraint(equalToConstant: 16),
-        ])
+        icon.widthAnchor.constraint(equalToConstant: Self.activityIconWidth).isActive = true
 
         let title = UILabel()
         title.font = font
@@ -1582,56 +1579,86 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         var headerViews: [UIView] = [icon, title]
-        if canExpand || activity.link != nil {
+        if activity.state == .failed {
+            let warning = UIImageView(image: UIImage(systemName: "exclamationmark.triangle", withConfiguration: symbolConfiguration))
+            warning.tintColor = .secondaryLabel
+            warning.setContentCompressionResistancePriority(.required, for: .horizontal)
+            warning.setContentHuggingPriority(.required, for: .horizontal)
+            headerViews.append(warning)
+        }
+        if opens || activity.link != nil {
             let chevron = UIImageView(image: UIImage(systemName: isExpanded ? "chevron.down" : "chevron.right", withConfiguration: UIImage.SymbolConfiguration(font: font, scale: .small)))
             chevron.tintColor = .tertiaryLabel
             chevron.setContentCompressionResistancePriority(.required, for: .horizontal)
             chevron.setContentHuggingPriority(.required, for: .horizontal)
             headerViews.append(chevron)
         }
+        // Keeps the warning and chevron beside the title rather than at the row's end.
+        let filler = UIView()
+        filler.setContentHuggingPriority(.init(1), for: .horizontal)
+        filler.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        headerViews.append(filler)
         let header = UIStackView(arrangedSubviews: headerViews)
         header.axis = .horizontal
         header.alignment = .center
         header.spacing = 6
+        header.setCustomSpacing(Self.activityIconGap, after: icon)
+        header.isLayoutMarginsRelativeArrangement = true
+        header.directionalLayoutMargins = NSDirectionalEdgeInsets(top: isGroupRow ? 6 : 4, leading: 0, bottom: isGroupRow ? 6 : 4, trailing: 0)
 
-        let chip = UIStackView(arrangedSubviews: [header])
-        chip.axis = .vertical
-        chip.alignment = .fill
-        chip.spacing = 6
-        chip.isLayoutMarginsRelativeArrangement = true
-        chip.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10)
-        chip.backgroundColor = .tertiarySystemFill
-        chip.layer.cornerRadius = 14
-        chip.layer.cornerCurve = .continuous
-
-        if isExpanded, let detail = activity.detail {
-            let label = UILabel()
-            label.font = font
-            label.adjustsFontForContentSizeCategory = true
-            label.textColor = .label
-            label.numberOfLines = 0
-            label.text = detail
-            chip.addArrangedSubview(label)
-            // The chip spans the row (see `configure`); its margins are 20 points against the bubble's usual 24.
-            postTextLabels.append((label, -4))
-        }
-
-        chip.isAccessibilityElement = true
-        chip.accessibilityLabel = isExpanded ? [activity.title, activity.detail].compactMap(\.self).joined(separator: ", ") : activity.title
-        chip.accessibilityValue = switch activity.state {
+        header.isAccessibilityElement = true
+        header.accessibilityLabel = activity.title
+        header.accessibilityValue = switch activity.state {
         case .running: "In progress"
         case .failed: "Failed"
         case .done: nil
         }
         if let link = activity.link {
-            chip.accessibilityTraits = .button
-            chip.addGestureRecognizer(ChatLinkTapGesture(link: link))
-        } else if canExpand {
-            chip.accessibilityTraits = .button
-            chip.accessibilityHint = isExpanded ? "Hides the details" : "Shows the details"
-            chip.addGestureRecognizer(ChatActionTapGesture { [weak self] in self?.actions.toggleEmbed(index) })
+            header.accessibilityTraits = .button
+            header.addGestureRecognizer(ChatLinkTapGesture(link: link))
+        } else if opens {
+            header.accessibilityTraits = .button
+            header.accessibilityHint = isExpanded ? "Hides the details" : "Shows the details"
+            header.addGestureRecognizer(ChatActionTapGesture { [weak self] in self?.actions.toggleEmbed(key) })
         }
-        return chip
+
+        let row = UIStackView(arrangedSubviews: [header])
+        row.axis = .vertical
+        row.alignment = .fill
+        guard isExpanded else { return row }
+
+        let stepIndent = indent + Self.activityIconWidth + Self.activityIconGap
+        if !activity.steps.isEmpty {
+            let steps = UIStackView(arrangedSubviews: activity.steps.enumerated().map { position, step in
+                activityView(step, key: (key + 1) * 10000 + position, indent: stepIndent)
+            })
+            steps.axis = .vertical
+            steps.alignment = .fill
+            steps.isLayoutMarginsRelativeArrangement = true
+            steps.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 0, leading: isGroupRow ? stepIndent : 0, bottom: 4, trailing: 0)
+            row.addArrangedSubview(steps)
+        } else if let detail = activity.detail {
+            let label = UILabel()
+            label.font = UIFont.preferredFont(forTextStyle: .footnote)
+            label.adjustsFontForContentSizeCategory = true
+            label.textColor = .label
+            label.numberOfLines = 0
+            label.text = detail
+            let box = UIStackView(arrangedSubviews: [label])
+            box.isLayoutMarginsRelativeArrangement = true
+            box.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 8, leading: 10, bottom: 8, trailing: 10)
+            box.backgroundColor = .tertiarySystemFill
+            box.layer.cornerRadius = 12
+            box.layer.cornerCurve = .continuous
+            let boxRow = UIStackView(arrangedSubviews: [box])
+            boxRow.isLayoutMarginsRelativeArrangement = true
+            boxRow.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 2, leading: isGroupRow ? stepIndent : 0, bottom: 6, trailing: 0)
+            row.addArrangedSubview(boxRow)
+            // The box starts past the row's symbol and pads its text by 10 on each side; `postTextLabels` insets are
+            // against the bubble's usual 24 points.
+            postTextLabels.append((label, (isGroupRow ? stepIndent : indent) + 20 - 24))
+        }
+        return row
     }
 
     /// A message from elsewhere, drawn like a reply quote: who sent it where, then its text, three lines until

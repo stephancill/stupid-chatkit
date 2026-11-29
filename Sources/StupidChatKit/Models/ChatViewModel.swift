@@ -141,8 +141,9 @@ public enum ChatEmbed: Hashable, Sendable {
     case activity(ChatActivity)
 }
 
-/// A step of work shown as a chip (`ChatEmbed.activity`): a symbol, or a spinner while it runs, and a title on one
-/// line. Tapping a chip with `detail` opens it to show the detail under the title; one with `link` opens the link.
+/// A step of work (`ChatEmbed.activity`), drawn as a plain row: a symbol, or a spinner while it runs, a title on one
+/// line, a warning when it failed, and a chevron when it opens. Tapping opens `link`, or opens the row to show
+/// `steps` (a group, such as "Read 2 files, ran a command") as rows of their own, or `detail` under the title.
 public struct ChatActivity: Hashable, Sendable {
     public enum State: Hashable, Sendable {
         case running
@@ -155,13 +156,20 @@ public struct ChatActivity: Hashable, Sendable {
     public let detail: String?
     public let state: State
     public let link: URL?
+    /// The steps a group summarizes, each opening on its own.
+    public let steps: [ChatActivity]
 
-    public init(title: String, systemImage: String, detail: String? = nil, state: State = .done, link: URL? = nil) {
+    public init(title: String, systemImage: String, detail: String? = nil, state: State = .done, link: URL? = nil, steps: [ChatActivity] = []) {
         self.title = title
         self.systemImage = systemImage
         self.detail = detail
         self.state = state
         self.link = link
+        self.steps = steps
+    }
+
+    var searchableParts: [String] {
+        [title, detail ?? ""] + steps.flatMap(\.searchableParts)
     }
 }
 
@@ -1861,7 +1869,7 @@ public class ChatViewModel: ObservableObject {
             case let .image(_, _, alt, _, _): parts.append(alt ?? "")
             case let .file(_, filename, subtitle, _): parts += [filename, subtitle ?? ""]
             case let .sticker(sticker): parts.append(sticker.alt ?? "")
-            case let .activity(activity): parts += [activity.title, activity.detail ?? ""]
+            case let .activity(activity): parts += activity.searchableParts
             case .pending, .video, .voice: break
             }
         }
