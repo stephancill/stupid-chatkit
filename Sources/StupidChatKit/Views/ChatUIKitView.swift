@@ -72,6 +72,10 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
     private var messageIdByKey: [String: String] = [:]
     /// Names of the others typing, which the typing row at the end of the list shows.
     private var typingNames: [String] = []
+    /// Adds or removes the typing row once typing has started or stopped for a moment; see `updateTypingRow(_:)`.
+    private var typingRowChange: DispatchWorkItem?
+    /// When the user last sent a message (or jumped to the newest); typing right after answers it.
+    private var followedLatestAt = Date.distantPast
     /// Messages whose spoilers were tapped open; they stay open while the chat is.
     private var revealedSpoilers: Set<String> = []
     /// Messages in this chat with a reminder, by id, and when it is due.
@@ -838,6 +842,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
         viewModel.$typingNames.removeDuplicates().sink { [weak self] names in self?.updateTypingRow(names) }.store(in: &cancellables)
         viewModel.$composerMenu.removeDuplicates().sink { [weak self] menu in self?.updateComposerMenu(menu) }.store(in: &cancellables)
         viewModel.$scrollToLatestRequest.dropFirst().sink { [weak self] _ in
+            self?.followedLatestAt = Date()
             DispatchQueue.main.async {
                 self?.isAnchoredToDivider = false
                 self?.isPinnedToBottom = true
@@ -3079,8 +3084,38 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
     }
 
     /// Adds, updates or removes the typing row, following the bottom as it comes and goes.
+    ///
+    /// Typing usually stops just before the message being typed arrives, often a turn or two later. The row stays a
+    /// moment for it, so `applySnapshot` replaces the row with the message in one change, rather than the list moving
+    /// down as the row goes and back up as the message comes. The row comes once typing has lasted a moment, so typing
+    /// that stops at once (an assistant between its reply and the end of its run) doesn't add the row and take it away
+    /// again; typing that answers the user's message just sent shows at once, with the sent message.
     private func updateTypingRow(_ names: [String]) {
-        typingNames = names
+        typingRowChange?.cancel()
+        typingRowChange = nil
+        let isShown = dataSource.snapshot().indexOfItem(.typing) != nil
+        if names.isEmpty {
+            typingNames = []
+            if isShown { changeTypingRow(after: 0.15, names: []) }
+        } else if isShown || Date().timeIntervalSince(followedLatestAt) < 1 {
+            typingNames = names
+            applyTypingRow()
+        } else {
+            changeTypingRow(after: 0.25, names: names)
+        }
+    }
+
+    private func changeTypingRow(after delay: TimeInterval, names: [String]) {
+        let change = DispatchWorkItem { [weak self] in
+            self?.typingRowChange = nil
+            self?.typingNames = names
+            self?.applyTypingRow()
+        }
+        typingRowChange = change
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: change)
+    }
+
+    private func applyTypingRow() {
         var snapshot = dataSource.snapshot()
         guard let lastDay = snapshot.sectionIdentifiers.last else { return }
         let isShown = snapshot.indexOfItem(.typing) != nil
