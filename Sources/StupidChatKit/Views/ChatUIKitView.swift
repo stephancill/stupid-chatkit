@@ -139,6 +139,9 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
     private var holdsListThroughLayout = false
     /// The item whose bubble is hidden while its copy flies from the send button.
     private var flyingKey: String?
+    /// Typing that started while a sent message was flying, shown once it lands: added sooner, its row pushed the list
+    /// up under the bubble, which then landed a row below where it ended up.
+    private var typingAfterFlight: [String]?
     /// While a jump's scroll animates, the messages it passes neither page in history nor count as seen.
     private var isAnimatingJump = false
     private let jumpToLatestButton = UIButton(type: .system)
@@ -334,7 +337,9 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
             let layout = bubbleLayout(at: index)
             let reply = message.replyToId.map(replyQuote(for:))
             prefetchReactorAvatars(on: message)
-            cell.bubbleView.alpha = id == focusedMessageId || id == flyingKey ? 0 : 1
+            // The flight is keyed by item, which stays the sending copy's id once the network confirms the message: a
+            // confirmation arriving mid-flight must keep the cell hidden under the flying bubble.
+            cell.bubbleView.alpha = id == focusedMessageId || itemKey(for: id) == flyingKey ? 0 : 1
             let availableWidth = collectionView.bounds.width > 0 ? collectionView.bounds.width : view.bounds.width
             configuredWidth = availableWidth
             cell.configure(
@@ -1630,6 +1635,9 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
             }
         }
         sendButton.alpha = 1
+        if let names = typingAfterFlight {
+            updateTypingRow(names)
+        }
     }
 
     private func updateTextViewHeight() {
@@ -3094,7 +3102,12 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
     private func updateTypingRow(_ names: [String]) {
         typingRowChange?.cancel()
         typingRowChange = nil
+        typingAfterFlight = nil
         let isShown = dataSource.snapshot().indexOfItem(.typing) != nil
+        if flyingKey != nil, !names.isEmpty, !isShown {
+            typingAfterFlight = names
+            return
+        }
         if names.isEmpty {
             typingNames = []
             if isShown { changeTypingRow(after: 0.15, names: []) }
