@@ -159,4 +159,60 @@ final class ChatMessageCellTests: XCTestCase {
         configure(resigned)
         XCTAssertNotNil(photo()?.image)
     }
+
+    /// Reactions wrap into lines that fill before the next, rather than overflowing the bubble into the time.
+    func testReactionsWrapIntoLines() {
+        let wrapped = ChatMessageCell.reactionLines(widths: [60, 60, 60, 60, 60], spacing: 6, maxWidth: 200, timeWidth: 50)
+        XCTAssertEqual(wrapped.lines, [0 ..< 3, 3 ..< 5])
+        XCTAssertEqual(wrapped.lineWidths, [192, 126])
+        XCTAssertTrue(wrapped.timeFits)
+
+        // The time takes a line of its own when the last line leaves it no room.
+        let full = ChatMessageCell.reactionLines(widths: [60, 60, 60], spacing: 6, maxWidth: 200, timeWidth: 50)
+        XCTAssertEqual(full.lines, [0 ..< 3])
+        XCTAssertFalse(full.timeFits)
+
+        // A chip wider than a line takes one of its own.
+        let wide = ChatMessageCell.reactionLines(widths: [250, 40], spacing: 6, maxWidth: 200, timeWidth: 0)
+        XCTAssertEqual(wide.lines, [0 ..< 1, 1 ..< 2])
+
+        XCTAssertEqual(ChatMessageCell.reactionLines(widths: [], maxWidth: 200, timeWidth: 50).lines, [])
+    }
+
+    /// Every reaction shows, inside the bubble, however many there are.
+    func testManyReactionsStayInsideTheBubble() {
+        let width: CGFloat = 390
+        let cell = ChatMessageCell(frame: CGRect(x: 0, y: 0, width: width, height: 44))
+        let reactions = ["👆", "🔥", "🫡", "🎈", "🖖", "😂", "❤️", "👍", "🙏"].enumerated().map {
+            ChatReaction(emoji: $0.element, count: $0.offset + 1, includesYou: $0.offset == 0)
+        }
+        let body = NSAttributedString(string: "Happy Thanksgiving!", attributes: [.font: UIFont.preferredFont(forTextStyle: .body)])
+        cell.configure(
+            message: ChatMessage(id: "m", sender: ChatUser(id: "ada", name: "Ada", avatarURL: nil), timestamp: Date(), text: body.string, isOwn: false),
+            layout: ChatBubbleLayout(isOwn: false, isSystem: false, showsName: true, showsAvatar: true, startsGroup: true),
+            reply: nil, avatarURL: nil, body: body, embeds: [], reactions: reactions, actions: .init(), availableWidth: width,
+        )
+        let height = fittedHeight(of: cell, width: width)
+        cell.frame.size.height = height
+        cell.layoutIfNeeded()
+        var chips: [UIButton] = []
+        var views: [UIView] = [cell.contentView]
+        while let view = views.popLast() {
+            if let button = view as? UIButton, button.accessibilityLabel?.contains(", ") == true { chips.append(button) }
+            views += view.subviews
+        }
+        XCTAssertEqual(chips.count, reactions.count)
+        var bubble: UIView = chips[0]
+        while let parent = bubble.superview, parent !== cell.contentView {
+            bubble = parent
+        }
+        let rows = Set(chips.map { $0.convert($0.bounds, to: cell.contentView).minY })
+        XCTAssertGreaterThan(rows.count, 1)
+        for chip in chips {
+            let frame = chip.convert(chip.bounds, to: cell.contentView)
+            XCTAssertGreaterThanOrEqual(frame.minX, bubble.frame.minX)
+            XCTAssertLessThanOrEqual(frame.maxX, bubble.frame.maxX)
+            XCTAssertLessThanOrEqual(frame.maxY, height)
+        }
+    }
 }
