@@ -75,6 +75,31 @@ public protocol ChatNotConnectedError: Error {
     var isNotConnected: Bool { get }
 }
 
+/// An error a send throws when the network couldn't be reached, so the message didn't go: when `isOffline`, the
+/// framework keeps the message in the outbox, shown as sending, and sends it again once the chat can (it
+/// reconnects, the device comes back online, or a retry goes through). `URLError`s that mean the same (no
+/// internet, the host couldn't be found or reached) count without it.
+public protocol ChatOfflineError: Error {
+    var isOffline: Bool { get }
+}
+
+enum ChatOffline {
+    /// Whether `error` says the message never reached the network, so sending it again can't make it twice.
+    static func isOffline(_ error: any Error) -> Bool {
+        if let error = error as? any ChatOfflineError {
+            return error.isOffline
+        }
+        guard let error = error as? URLError else { return false }
+        return switch error.code {
+        case .notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .dataNotAllowed,
+             .internationalRoamingOff, .callIsActive:
+            true
+        default:
+            false
+        }
+    }
+}
+
 /// Reminders of messages in one chat, offered in a message's long-press menu when the chat's view model has
 /// them (`ChatViewModel.reminders`). The app keeps and delivers them.
 @MainActor

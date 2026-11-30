@@ -524,6 +524,13 @@ public final class AdapterChatViewModel<Adapter: ChatAdapter>: ChatViewModel {
     private var recordings: [String: ChatVoiceNote] = [:]
     /// Loaded from the store when first asked for.
     private var transcripts: [String: ChatTranscript]?
+    /// From `connect()` until `disconnect()`: the chat is on screen, so messages waiting in the outbox are retried.
+    private var isShown = false
+    private var isDeliveringQueued = false
+    /// The next try at sending messages that waited because the network couldn't be reached.
+    private var outboxRetryTask: Task<Void, Never>?
+    private var outboxRetryCount = 0
+    private var onlineObserver: (any NSObjectProtocol)?
     /// A computed property, since generic classes can't have static stored ones.
     private static var jumpPageLimit: Int {
         20
@@ -593,6 +600,8 @@ public final class AdapterChatViewModel<Adapter: ChatAdapter>: ChatViewModel {
 
     override public func connect() async {
         prepareToShow()
+        isShown = true
+        observeOnline()
         guard !isOpen, !isConnecting else { return }
         isConnecting = true
         defer { isConnecting = false }
@@ -647,10 +656,18 @@ public final class AdapterChatViewModel<Adapter: ChatAdapter>: ChatViewModel {
         } catch {
             (adapter as? any ChatLiveUpdating)?.stopFollowing()
             state = .disconnected(error.localizedDescription)
+            scheduleOutboxRetry()
         }
     }
 
     override public func disconnect() {
+        isShown = false
+        outboxRetryTask?.cancel()
+        outboxRetryTask = nil
+        if let onlineObserver {
+            NotificationCenter.default.removeObserver(onlineObserver)
+        }
+        onlineObserver = nil
         isOpen = false
         stopPolling()
         (adapter as? any ChatLiveUpdating)?.stopFollowing()
@@ -699,6 +716,7 @@ public final class AdapterChatViewModel<Adapter: ChatAdapter>: ChatViewModel {
         stopPolling()
         store.raiseEpoch(accountId: accountId)
         state = error.map { .disconnected($0.localizedDescription) } ?? .connecting
+        scheduleOutboxRetry()
     }
 
     override func poll() async {
@@ -960,10 +978,13 @@ public final class AdapterChatViewModel<Adapter: ChatAdapter>: ChatViewModel {
 
     // MARK: Outbox
 
-    /// Sends now while the chat is connected; before then, keeps the message in the outbox and shows it as sending
-    /// until `connect()` delivers it. Either way it is in the outbox while it goes, so it outlives the app closing.
+    /// Sends now while the chat is connected; before then, or while earlier messages wait for the network, keeps
+    /// the message in the outbox and shows it as sending until it can go, in order. Either way it is in the outbox
+    /// while it goes, so it outlives the app closing.
     private func submit(_ content: ChatOutboxItem.Content, recording: ChatVoiceNote? = nil) async {
-        var item = ChatOutboxItem(id: "queued-\(UUID().uuidString)", chatKey: chatKey, created: Date(), content: content, isInFlight: isOpen)
+        let waiting = ((try? store.outbox(chatKey: chatKey)) ?? []).contains { !$0.isInFlight }
+        let sendsNow = isOpen && !waiting
+        var item = ChatOutboxItem(id: "queued-\(UUID().uuidString)", chatKey: chatKey, created: Date(), content: content, isInFlight: sendsNow)
         recordings[item.id] = recording
         do {
             try store.enqueue(item)
@@ -971,17 +992,24 @@ public final class AdapterChatViewModel<Adapter: ChatAdapter>: ChatViewModel {
             errorMessage = error.localizedDescription
             return
         }
-        guard isOpen else {
+        guard sendsNow else {
             show(queued: item)
             if case .message = content {
                 draft = ""
                 attachments = []
             }
             replyingTo = nil
+            if isOpen {
+                await deliverQueued()
+            } else {
+                scheduleOutboxRetry()
+            }
             return
         }
         item.isInFlight = true
-        await deliver(item, clearsComposer: true)
+        if await deliver(item, clearsComposer: true) {
+            await deliverQueued()
+        }
     }
 
     private func show(queued item: ChatOutboxItem) {
@@ -1013,40 +1041,48 @@ public final class AdapterChatViewModel<Adapter: ChatAdapter>: ChatViewModel {
         }
     }
 
+    /// Sends the messages waiting in the outbox, oldest first, stopping at one the network can't be reached for.
     private func deliverQueued() async {
-        for var item in (try? store.outbox(chatKey: chatKey)) ?? [] where !item.isInFlight {
-            guard isOpen else { return }
+        guard !isDeliveringQueued else { return }
+        isDeliveringQueued = true
+        defer { isDeliveringQueued = false }
+        while isOpen, var item = ((try? store.outbox(chatKey: chatKey)) ?? []).first(where: { !$0.isInFlight }) {
             removeQueued(id: item.id)
             item.isInFlight = true
-            await deliver(item, clearsComposer: false)
+            guard await deliver(item, clearsComposer: false) else { return }
         }
+        outboxRetryCount = 0
     }
 
-    private func deliver(_ item: ChatOutboxItem, clearsComposer: Bool) async {
+    /// Returns false when the network couldn't be reached: what didn't go waits in the outbox again, shown as
+    /// sending, and a retry is scheduled.
+    private func deliver(_ item: ChatOutboxItem, clearsComposer: Bool) async -> Bool {
         try? store.enqueue(item)
         OutboxDeliveries.inProgress.insert(item.id)
-        defer {
-            OutboxDeliveries.inProgress.remove(item.id)
-            try? store.dequeue(id: item.id)
-            recordings[item.id] = nil
-        }
+        let outcome: SendOutcome
         switch item.content {
         case let .message(text, files, replyToId):
-            await sendOptimistically(text: text, attachments: files.map(\.attachment), replyToId: replyToId, clearsComposer: clearsComposer) { [weak self, adapter] message in
+            outcome = await sendOptimistically(text: text, attachments: files.map(\.attachment), replyToId: replyToId, clearsComposer: clearsComposer, waitsWhenOffline: true) { [weak self, adapter] message in
                 let id = try await adapter.send(message)
                 await self?.afterSend(id)
                 return id
             }
         case let .sticker(sticker, replyToId):
-            guard let sending = adapter as? any ChatStickerSending else { return }
-            await sendOptimistically(text: "", attachment: nil, sticker: sticker, replyToId: replyToId) { [weak self] in
+            guard let sending = adapter as? any ChatStickerSending else {
+                outcome = .failed
+                break
+            }
+            outcome = await sendOptimistically(text: "", attachment: nil, sticker: sticker, replyToId: replyToId, waitsWhenOffline: true) { [weak self] in
                 let id = try await sending.send(sticker: sticker, replyToId: replyToId)
                 await self?.afterSend(id)
                 return id
             }
         case let .voice(audio, fileExtension, duration, waveform, replyToId):
-            guard let voice = recordings[item.id] ?? Self.voiceNote(id: item.id, audio: audio, fileExtension: fileExtension, duration: duration, waveform: waveform) else { return }
-            await sendOptimistically(text: "", attachment: nil, voice: voice, replyToId: replyToId) { [weak self, adapter] in
+            guard let voice = recordings[item.id] ?? Self.voiceNote(id: item.id, audio: audio, fileExtension: fileExtension, duration: duration, waveform: waveform) else {
+                outcome = .failed
+                break
+            }
+            outcome = await sendOptimistically(text: "", attachment: nil, voice: voice, replyToId: replyToId, waitsWhenOffline: true) { [weak self, adapter] in
                 let id: String? = if let sending = adapter as? any ChatVoiceSending {
                     try await sending.send(voice: voice, replyToId: replyToId)
                 } else {
@@ -1054,6 +1090,66 @@ public final class AdapterChatViewModel<Adapter: ChatAdapter>: ChatViewModel {
                 }
                 await self?.afterSend(id)
                 return id
+            }
+        }
+        OutboxDeliveries.inProgress.remove(item.id)
+        guard case let .offline(index) = outcome else {
+            try? store.dequeue(id: item.id)
+            recordings[item.id] = nil
+            return true
+        }
+        var waiting = item
+        waiting.isInFlight = false
+        if index > 0, case let .message(_, files, _) = item.content {
+            // The text and the reply went with the first file.
+            waiting = ChatOutboxItem(id: item.id, chatKey: item.chatKey, created: item.created, content: .message(text: "", attachments: Array(files[index...]), replyToId: nil), isInFlight: false)
+        }
+        try? store.enqueue(waiting)
+        // Shown again in the outbox's order, ahead of messages sent while it was going.
+        let queuedItems = ((try? store.outbox(chatKey: chatKey)) ?? []).filter { !$0.isInFlight }
+        queuedItems.forEach { removeQueued(id: $0.id) }
+        queuedItems.forEach(show(queued:))
+        scheduleOutboxRetry()
+        return false
+    }
+
+    /// While the chat is on screen, tries the waiting messages again: soon at first, then less often. Coming back
+    /// online tries at once.
+    private func scheduleOutboxRetry() {
+        guard isShown, outboxRetryTask == nil, ((try? store.outbox(chatKey: chatKey)) ?? []).contains(where: { !$0.isInFlight }) else { return }
+        let delays: [Duration] = [.seconds(2), .seconds(5), .seconds(10), .seconds(30)]
+        let delay = delays[min(outboxRetryCount, delays.count - 1)]
+        outboxRetryCount += 1
+        outboxRetryTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled else { return }
+            self?.outboxRetryTask = nil
+            await self?.retryOutbox()
+        }
+    }
+
+    private func retryOutbox() async {
+        guard isShown else { return }
+        if isOpen {
+            await deliverQueued()
+        } else if !isConnecting {
+            // `connect()` sends what waits once it has connected, or schedules the next try.
+            await connect()
+        } else {
+            scheduleOutboxRetry()
+        }
+    }
+
+    private func observeOnline() {
+        guard onlineObserver == nil else { return }
+        ChatReachability.start()
+        onlineObserver = NotificationCenter.default.addObserver(forName: ChatReachability.didBecomeOnline, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                outboxRetryTask?.cancel()
+                outboxRetryTask = nil
+                outboxRetryCount = 0
+                Task { await self.retryOutbox() }
             }
         }
     }

@@ -305,6 +305,60 @@ final class AdapterChatViewModelTests: XCTestCase {
         _ = chat
     }
 
+    func testAMessageSentOfflineWaitsAndGoesOnceTheNetworkIsBack() async throws {
+        let adapter = FakeAdapter()
+        adapter.pages = [[message(1)]]
+        adapter.failsSendAfter = 0
+        adapter.sendError = URLError(.notConnectedToInternet)
+        let chat = makeChat(adapter)
+        await chat.connect()
+        chat.draft = "Offline"
+        await chat.send()
+        XCTAssertNil(chat.errorMessage, "nothing failed: it waits")
+        XCTAssertEqual(chat.draft, "", "the composer stays free")
+        XCTAssertEqual(chat.messages.last?.text, "Offline")
+        XCTAssertTrue(chat.messages.last?.isSending ?? false)
+        XCTAssertEqual(try store.outbox(chatKey: chat.chatKey).map(\.isInFlight), [false])
+
+        chat.draft = "Second"
+        await chat.send()
+        XCTAssertEqual(chat.messages.filter(\.isSending).map(\.text), ["Offline", "Second"], "in order, behind the first")
+
+        adapter.failsSendAfter = nil
+        try await Task.sleep(for: .milliseconds(2500))
+        XCTAssertEqual(adapter.sent.map(\.text), ["Offline", "Second"])
+        XCTAssertFalse(chat.messages.contains(where: \.isSending))
+        XCTAssertEqual(try store.outbox(chatKey: chat.chatKey), [])
+        chat.disconnect()
+    }
+
+    func testFilesLeftOfflineWaitWithoutTheTextThatWent() async throws {
+        let adapter = FakeAdapter()
+        adapter.acceptsAttachments = true
+        adapter.failsSendAfter = 1
+        adapter.sendError = ChatOfflineTestError()
+        adapter.pages = [[message(1)]]
+        let chat = makeChat(adapter)
+        await chat.connect()
+        chat.draft = "Look"
+        chat.attachments = (1 ... 3).map(file)
+        await chat.send()
+        XCTAssertEqual(adapter.sent.map(\.attachment?.filename), ["1.txt"])
+        XCTAssertTrue(chat.attachments.isEmpty)
+        XCTAssertNil(chat.errorMessage)
+        let waiting = try store.outbox(chatKey: chat.chatKey)
+        guard case let .message(text, files, _) = waiting.first?.content else { return XCTFail("expected a waiting message") }
+        XCTAssertEqual(text, "")
+        XCTAssertEqual(files.map(\.filename), ["2.txt", "3.txt"])
+        chat.disconnect()
+
+        adapter.failsSendAfter = nil
+        let again = makeChat(adapter)
+        await again.connect()
+        XCTAssertEqual(adapter.sent.map(\.attachment?.filename), ["1.txt", "2.txt", "3.txt"])
+        again.disconnect()
+    }
+
     func testAdapterChangesOutsideCallsReachTheScreen() async {
         let adapter = FakeAdapter()
         adapter.pages = [[message(1)]]
@@ -854,7 +908,7 @@ final class AdapterChatViewModelTests: XCTestCase {
     func testAFailedStickerGoesAwayWithTheReason() async {
         let adapter = FakeStickerAdapter()
         adapter.pages = [[message(1)]]
-        adapter.stickerError = URLError(.notConnectedToInternet)
+        adapter.stickerError = URLError(.badServerResponse)
         let chat = makeChat(adapter)
         await chat.connect()
         chat.draft = "Half written"
@@ -1377,8 +1431,9 @@ private class FakeAdapter: ChatAdapter {
         try? history?.write(messages.map(record))
     }
 
-    /// Sends after this many succeed fail.
+    /// Sends after this many succeed fail, with `sendError`.
     var failsSendAfter: Int?
+    var sendError: Error = URLError(.badServerResponse)
 
     /// How long the network takes to answer a send.
     var sendDelay: Duration?
@@ -1388,7 +1443,7 @@ private class FakeAdapter: ChatAdapter {
             try await Task.sleep(for: sendDelay)
         }
         if let failsSendAfter, sent.count >= failsSendAfter {
-            throw URLError(.notConnectedToInternet)
+            throw sendError
         }
         sent.append(message)
         let id = "sent-\(sent.count)"
@@ -1729,4 +1784,8 @@ private final class FakeUnseenReactionsAdapter: FakeAdapter, ChatUnseenReactions
 
 private func file(_ n: Int) -> ChatAttachment {
     ChatAttachment(data: Data("\(n)".utf8), mimeType: "text/plain", filename: "\(n).txt", isImage: false)
+}
+
+private struct ChatOfflineTestError: ChatOfflineError {
+    let isOffline = true
 }

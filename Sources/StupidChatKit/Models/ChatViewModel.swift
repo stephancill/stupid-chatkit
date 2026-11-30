@@ -1069,8 +1069,11 @@ public class ChatViewModel: ObservableObject {
     /// message with that id is in `history`, so it never blinks out; without an id it goes when `deliver`
     /// returns, which should first load the sent message. A failure takes it away and puts the text and
     /// attachment back in the composer, if the user hasn't started another message. A sticker or voice message shows
-    /// as itself and leaves the draft as it is; a voice message that fails is lost, like a sticker.
-    func sendOptimistically(text: String, attachment: ChatAttachment?, sticker: ChatSticker? = nil, voice: ChatVoiceNote? = nil, forward: ChatForward? = nil, replyToId: String?, clearsComposer: Bool = true, deliver: () async throws -> String?) async {
+    /// as itself and leaves the draft as it is; a voice message that fails is lost, like a sticker. With
+    /// `waitsWhenOffline`, a failure because the network couldn't be reached (`ChatOffline`) only takes the copy away
+    /// and returns `.offline(0)`, for the caller to keep the message waiting.
+    @discardableResult
+    func sendOptimistically(text: String, attachment: ChatAttachment?, sticker: ChatSticker? = nil, voice: ChatVoiceNote? = nil, forward: ChatForward? = nil, replyToId: String?, clearsComposer: Bool = true, waitsWhenOffline: Bool = false, deliver: () async throws -> String?) async -> SendOutcome {
         errorMessage = nil
         let part = stageSending(text: text, attachment: attachment, sticker: sticker, voice: voice, forward: forward, replyToId: replyToId)
         let keepsDraft = sticker != nil || voice != nil || forward != nil
@@ -1084,6 +1087,10 @@ public class ChatViewModel: ObservableObject {
         do {
             try await finishSending(part, id: deliver())
             ChatKit.onEvent(.messageSent(network: network, hasAttachment: attachment != nil, isVoice: voice != nil, isReply: replyToId != nil, error: nil))
+        } catch where waitsWhenOffline && ChatOffline.isOffline(error) {
+            dropSending(part)
+            composeMessages()
+            return .offline(from: 0)
         } catch {
             ChatKit.onEvent(.messageSent(network: network, hasAttachment: attachment != nil, isVoice: voice != nil, isReply: replyToId != nil, error: error))
             dropSending(part)
@@ -1092,20 +1099,34 @@ public class ChatViewModel: ObservableObject {
                 attachments = attachment.map { [$0] } ?? []
             }
             errorMessage = error.localizedDescription
+            composeMessages()
+            return .failed
         }
         composeMessages()
+        return .sent
+    }
+
+    /// How an optimistic send ended.
+    enum SendOutcome: Equatable {
+        case sent
+        /// The composer has the message back and `errorMessage` says why.
+        case failed
+        /// The network couldn't be reached: the parts from this index on didn't go.
+        case offline(from: Int)
     }
 
     /// Several files sent together: one message each, in order, the first carrying the text and the reply. All of
     /// them show as sending at once and go one after another; a failure stops there, takes away the copies not yet
-    /// sent and puts their files (and the text, if the first failed) back in an empty composer.
-    func sendOptimistically(text: String, attachments files: [ChatAttachment], replyToId: String?, clearsComposer: Bool = true, deliver: @MainActor (ChatOutgoing) async throws -> String?) async {
+    /// sent and puts their files (and the text, if the first failed) back in an empty composer; with
+    /// `waitsWhenOffline`, one the network couldn't be reached for only takes those copies away and returns
+    /// `.offline(from:)` with its index.
+    @discardableResult
+    func sendOptimistically(text: String, attachments files: [ChatAttachment], replyToId: String?, clearsComposer: Bool = true, waitsWhenOffline: Bool = false, deliver: @MainActor (ChatOutgoing) async throws -> String?) async -> SendOutcome {
         guard files.count > 1 else {
             let attachment = files.first
-            await sendOptimistically(text: text, attachment: attachment, replyToId: replyToId, clearsComposer: clearsComposer) {
+            return await sendOptimistically(text: text, attachment: attachment, replyToId: replyToId, clearsComposer: clearsComposer, waitsWhenOffline: waitsWhenOffline) {
                 try await deliver(ChatOutgoing(text: text, attachment: attachment, replyToId: replyToId))
             }
-            return
         }
         errorMessage = nil
         let outgoing = files.enumerated().map { index, file in
@@ -1123,6 +1144,10 @@ public class ChatViewModel: ObservableObject {
             do {
                 try await finishSending(parts[index], id: deliver(message))
                 ChatKit.onEvent(.messageSent(network: network, hasAttachment: true, isVoice: false, isReply: message.replyToId != nil, error: nil))
+            } catch where waitsWhenOffline && ChatOffline.isOffline(error) {
+                parts[index...].forEach(dropSending)
+                composeMessages()
+                return .offline(from: index)
             } catch {
                 ChatKit.onEvent(.messageSent(network: network, hasAttachment: true, isVoice: false, isReply: message.replyToId != nil, error: error))
                 parts[index...].forEach(dropSending)
@@ -1133,10 +1158,12 @@ public class ChatViewModel: ObservableObject {
                     attachments = Array(files[index...])
                 }
                 errorMessage = error.localizedDescription
-                break
+                composeMessages()
+                return .failed
             }
         }
         composeMessages()
+        return .sent
     }
 
     /// A message being sent: its "sending" id and the picked image it shows.
