@@ -353,7 +353,12 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
     private let systemLabel = UILabel()
     /// Where a system row's card goes when tapped.
     private var systemLink: URL?
+    /// The reaction chips, in lines that wrap to the bubble's width, as in Telegram.
     private let reactionsRow = FrameSnappingStackView()
+    /// The width the reaction lines need, with the time beside the last line when it fits there.
+    private var reactionsWidth: CGFloat = 0
+    /// Whether the time sits beside the last line of reactions rather than on a line of its own.
+    private var timeFitsBesideReactions = true
     private let reactionsContainer = FrameSnappingView()
     /// Rows of buttons under the bubble, such as a bot's inline keyboard, as wide as the bubble.
     private let buttonsStack = UIStackView()
@@ -426,7 +431,9 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
         embedsStack.spacing = 6
         timeSpacer.heightAnchor.constraint(equalToConstant: 12).isActive = true
 
-        reactionsRow.spacing = 8
+        reactionsRow.axis = .vertical
+        reactionsRow.alignment = .leading
+        reactionsRow.spacing = Self.reactionSpacing
         reactionsRow.translatesAutoresizingMaskIntoConstraints = false
         reactionsContainer.addSubview(reactionsRow)
         // A reaction is configured at the cell's old height and the cell grows inside an animation. The row keeps
@@ -438,8 +445,8 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
             reactionsRow.topAnchor.constraint(equalTo: reactionsContainer.topAnchor, constant: 4),
             rowBottom,
             reactionsRow.leadingAnchor.constraint(equalTo: reactionsContainer.leadingAnchor),
-            // Leave room for the time, which sits at the bubble's bottom-right.
-            reactionsRow.trailingAnchor.constraint(lessThanOrEqualTo: reactionsContainer.trailingAnchor, constant: -40),
+            // The lines leave room for the time themselves (`reactionLines`).
+            reactionsRow.trailingAnchor.constraint(lessThanOrEqualTo: reactionsContainer.trailingAnchor),
         ])
         replyView.isUserInteractionEnabled = true
         replyView.addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(replyQuoteTapped)))
@@ -823,7 +830,14 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
             embedsStack.addArrangedSubview(makeView(for: embed, index: index))
         }
         embedsStack.isHidden = otherEmbeds == 0
-        configureReactions(reactions, messageId: message.id)
+        // Reactions wrap at the widest the bubble can be: the images' width when it has any, which sets it.
+        let mediaWidth = mediaStack.arrangedSubviews.map(Self.fittingWidth).max().map { ceil($0) + 4 - 24 }
+        configureReactions(
+            reactions,
+            messageId: message.id,
+            maxWidth: max(0, mediaWidth ?? Self.maxContentWidth(availableWidth: availableWidth, isOwn: layout.isOwn)),
+            timeWidth: isActivityRow ? 0 : timeRowWidth + Self.reactionTimeGap,
+        )
 
         let hasHeader = layout.showsName || reply != nil || reminderDue != nil || !forwardLabel.isHidden
         let hasMedia = !mediaStack.arrangedSubviews.isEmpty
@@ -833,7 +847,7 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
         // its transcript, needs the time on a line of its own.
         let isLoneVoice = text == nil && reactions.isEmpty && embeds.count == 1 && embeds.allSatisfy(Self.fitsContent)
             && !embeds.contains(where: showsTextUnder)
-        timeSpacer.isHidden = (text != nil && endsWithText) || !reactions.isEmpty || !hasContent || isLoneVoice || isActivityRow
+        timeSpacer.isHidden = (text != nil && endsWithText) || (!reactions.isEmpty && timeFitsBesideReactions) || !hasContent || isLoneVoice || isActivityRow
         headerStack.isHidden = !hasHeader
         mediaStack.isHidden = !hasMedia
         contentStack.isHidden = !hasContent
@@ -898,7 +912,7 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
                 bodyLabel.attributedText.map { Self.textWidth($0, max: Self.maxContentWidth(availableWidth: availableWidth, isOwn: layout.isOwn)) },
                 embedsStack.isHidden ? nil : embeds.allSatisfy(Self.fitsContent)
                     ? Self.fittingWidth(embedsStack) : Self.maxContentWidth(availableWidth: availableWidth, isOwn: layout.isOwn),
-                reactionsContainer.isHidden ? nil : reactionsRowWidth + 40,
+                reactionsContainer.isHidden ? nil : reactionsWidth,
                 timeSpacer.isHidden ? nil : timeRowWidth,
                 // Content widths leave out the bubble's padding, which the buttons don't have.
                 buttonsStack.arrangedSubviews.isEmpty ? nil : buttonsRowsWidth - 24,
@@ -1002,12 +1016,39 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
         return ceil(bounds.width)
     }
 
-    /// The chips' natural single-line widths. A compressed fitting size let a chip's title wrap, so the
-    /// bubble could come out narrower than its chips (seen after toggling a reaction).
-    private var reactionsRowWidth: CGFloat {
-        let views = reactionsRow.arrangedSubviews
-        let widths = views.map(\.intrinsicContentSize.width).reduce(0, +)
-        return ceil(widths + reactionsRow.spacing * CGFloat(max(0, views.count - 1)))
+    static let reactionSpacing: CGFloat = 6
+    /// Between the last chip and the time beside it.
+    static let reactionTimeGap: CGFloat = 8
+
+    /// Breaks chips of the given widths into lines no wider than `maxWidth`, filling each before the next, and
+    /// says whether the time (`timeWidth`, with its gap) fits beside the last line. A chip wider than a line
+    /// takes one of its own.
+    static func reactionLines(
+        widths: [CGFloat],
+        spacing: CGFloat = reactionSpacing,
+        maxWidth: CGFloat,
+        timeWidth: CGFloat,
+    ) -> (lines: [Range<Int>], lineWidths: [CGFloat], timeFits: Bool) {
+        var lines: [Range<Int>] = []
+        var lineWidths: [CGFloat] = []
+        var start = 0
+        var width: CGFloat = 0
+        for (index, chip) in widths.enumerated() {
+            if index > start, width + spacing + chip > maxWidth {
+                lines.append(start ..< index)
+                lineWidths.append(width)
+                start = index
+                width = chip
+            } else {
+                width += index > start ? spacing + chip : chip
+            }
+        }
+        if start < widths.count {
+            lines.append(start ..< widths.count)
+            lineWidths.append(width)
+        }
+        let timeFits = (lineWidths.last ?? 0) + timeWidth <= maxWidth
+        return (lines, lineWidths, timeFits)
     }
 
     private static func fittingWidth(_ view: UIView) -> CGFloat {
@@ -1044,7 +1085,7 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
         return "Due in " + (dueFormatter.string(from: max(60, (interval / 60).rounded(.up) * 60)) ?? "")
     }
 
-    private func configureReactions(_ reactions: [ChatReaction], messageId: String) {
+    private func configureReactions(_ reactions: [ChatReaction], messageId: String, maxWidth: CGFloat, timeWidth: CGFloat) {
         // Like Telegram, a reaction that arrives on a shown message pops in, one that goes shrinks out, and the
         // rest just move.
         let shown = shownReactions?.messageId == messageId ? shownReactions?.reactions : nil
@@ -1066,8 +1107,9 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
         reactionsRow.arrangedSubviews.forEach { $0.removeFromSuperview() }
         chipEmojis = [:]
         reactionsContainer.isHidden = reactions.isEmpty
-        let visible = reactions.prefix(5)
-        for reaction in visible {
+        var chips: [UIView] = []
+        var arriving: [UIView] = []
+        for reaction in reactions {
             var configuration = UIButton.Configuration.filled()
             configuration.cornerStyle = .capsule
             configuration.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 10, bottom: 5, trailing: 11)
@@ -1109,18 +1151,28 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
             let interaction = UIContextMenuInteraction(delegate: self)
             chip.addInteraction(interaction)
             chipEmojis[ObjectIdentifier(interaction)] = (emoji, chip)
-            reactionsRow.addArrangedSubview(chip)
+            chips.append(chip)
             if let previous, !previous.contains(emoji) {
-                Self.popIn(chip.layer)
+                arriving.append(chip)
             }
         }
-        if reactions.count > visible.count {
-            let more = UILabel()
-            more.text = "+\(reactions.count - visible.count)"
-            more.font = .preferredFont(forTextStyle: .footnote)
-            more.textColor = isOwn ? .white : .secondaryLabel
-            reactionsRow.addArrangedSubview(more)
+        // Every reaction shows, in as many lines as it takes. The chips' natural single-line widths: a compressed
+        // fitting size let a chip's title wrap, so the bubble could come out narrower than its chips.
+        let layout = Self.reactionLines(
+            widths: chips.map { ceil($0.intrinsicContentSize.width) },
+            maxWidth: maxWidth,
+            timeWidth: timeWidth,
+        )
+        for range in layout.lines {
+            let line = FrameSnappingStackView(arrangedSubviews: Array(chips[range]))
+            line.spacing = Self.reactionSpacing
+            line.snapsFrame = snapsFrames
+            reactionsRow.addArrangedSubview(line)
         }
+        arriving.forEach { Self.popIn($0.layer) }
+        timeFitsBesideReactions = layout.timeFits
+        let widest = layout.lineWidths.max() ?? 0
+        reactionsWidth = ceil(layout.timeFits ? max(widest, (layout.lineWidths.last ?? 0) + timeWidth) : widest)
     }
 
     /// Shrinks a copy of a removed chip where it was, over the bubble, since the chip itself leaves the row now.

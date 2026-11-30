@@ -24,7 +24,13 @@ public struct ChatInfo: Equatable, Sendable {
 /// A message the user is sending.
 public struct ChatOutgoing {
     public let text: String
-    public let attachment: ChatAttachment?
+    /// The first of `attachments`.
+    public var attachment: ChatAttachment? {
+        attachments.first
+    }
+
+    /// The files the message carries: at most one, except for adapters that adopt `ChatAlbumSending`.
+    public let attachments: [ChatAttachment]
     public let replyToId: String?
     /// Parts of `text` to set in italics (UTF-16 ranges), such as a forwarded copy's "Forwarded". Networks with
     /// formatting apply them (Telegram's entities, Markdown with `markdownText`); plain-text networks leave them out.
@@ -34,8 +40,12 @@ public struct ChatOutgoing {
     public var links: [ChatOutgoingLink] = []
 
     public init(text: String, attachment: ChatAttachment?, replyToId: String?, italics: [NSRange] = [], links: [ChatOutgoingLink] = []) {
+        self.init(text: text, attachments: attachment.map { [$0] } ?? [], replyToId: replyToId, italics: italics, links: links)
+    }
+
+    public init(text: String, attachments: [ChatAttachment], replyToId: String?, italics: [NSRange] = [], links: [ChatOutgoingLink] = []) {
         self.text = text
-        self.attachment = attachment
+        self.attachments = attachments
         self.replyToId = replyToId
         self.italics = italics
         self.links = links
@@ -444,6 +454,11 @@ public protocol ChatVoiceSending: ChatAdapter {
     /// Returns the sent message's id, as `send(_:)` does.
     func send(voice: ChatVoiceNote, replyToId: String?) async throws -> String?
 }
+
+/// Several files sent as one message, the way the network keeps them together (an album, a prompt with files):
+/// the composer's files arrive in one `ChatOutgoing` (`attachments`) instead of one message each.
+@MainActor
+public protocol ChatAlbumSending: ChatAdapter {}
 
 /// Text that runs a command rather than posting a message, which may post nothing.
 @MainActor
@@ -1062,7 +1077,7 @@ public final class AdapterChatViewModel<Adapter: ChatAdapter>: ChatViewModel {
         let outcome: SendOutcome
         switch item.content {
         case let .message(text, files, replyToId):
-            outcome = await sendOptimistically(text: text, attachments: files.map(\.attachment), replyToId: replyToId, clearsComposer: clearsComposer, waitsWhenOffline: true) { [weak self, adapter] message in
+            outcome = await sendOptimistically(text: text, attachments: files.map(\.attachment), together: adapter is any ChatAlbumSending, replyToId: replyToId, clearsComposer: clearsComposer, waitsWhenOffline: true) { [weak self, adapter] message in
                 let id = try await adapter.send(message)
                 await self?.afterSend(id)
                 return id

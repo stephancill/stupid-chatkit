@@ -1091,7 +1091,7 @@ public class ChatViewModel: ObservableObject {
     /// `waitsWhenOffline`, a failure because the network couldn't be reached (`ChatOffline`) only takes the copy away
     /// and returns `.offline(0)`, for the caller to keep the message waiting.
     @discardableResult
-    func sendOptimistically(text: String, attachment: ChatAttachment?, sticker: ChatSticker? = nil, voice: ChatVoiceNote? = nil, forward: ChatForward? = nil, replyToId: String?, clearsComposer: Bool = true, waitsWhenOffline: Bool = false, deliver: () async throws -> String?) async -> SendOutcome {
+    func sendOptimistically(text: String, attachment: ChatAttachment?, restoring files: [ChatAttachment]? = nil, sticker: ChatSticker? = nil, voice: ChatVoiceNote? = nil, forward: ChatForward? = nil, replyToId: String?, clearsComposer: Bool = true, waitsWhenOffline: Bool = false, deliver: () async throws -> String?) async -> SendOutcome {
         errorMessage = nil
         let part = stageSending(text: text, attachment: attachment, sticker: sticker, voice: voice, forward: forward, replyToId: replyToId)
         let keepsDraft = sticker != nil || voice != nil || forward != nil
@@ -1114,7 +1114,7 @@ public class ChatViewModel: ObservableObject {
             dropSending(part)
             if !keepsDraft, draft.isEmpty, attachments.isEmpty {
                 draft = text
-                attachments = attachment.map { [$0] } ?? []
+                attachments = files ?? attachment.map { [$0] } ?? []
             }
             errorMessage = error.localizedDescription
             composeMessages()
@@ -1137,9 +1137,15 @@ public class ChatViewModel: ObservableObject {
     /// them show as sending at once and go one after another; a failure stops there, takes away the copies not yet
     /// sent and puts their files (and the text, if the first failed) back in an empty composer; with
     /// `waitsWhenOffline`, one the network couldn't be reached for only takes those copies away and returns
-    /// `.offline(from:)` with its index.
+    /// `.offline(from:)` with its index. `together` sends them as one message instead (`ChatAlbumSending`), shown
+    /// sending as the first file; a failure puts them all back.
     @discardableResult
-    func sendOptimistically(text: String, attachments files: [ChatAttachment], replyToId: String?, clearsComposer: Bool = true, waitsWhenOffline: Bool = false, deliver: @MainActor (ChatOutgoing) async throws -> String?) async -> SendOutcome {
+    func sendOptimistically(text: String, attachments files: [ChatAttachment], together: Bool = false, replyToId: String?, clearsComposer: Bool = true, waitsWhenOffline: Bool = false, deliver: @MainActor (ChatOutgoing) async throws -> String?) async -> SendOutcome {
+        if together, files.count > 1 {
+            return await sendOptimistically(text: text, attachment: files.first, restoring: files, replyToId: replyToId, clearsComposer: clearsComposer, waitsWhenOffline: waitsWhenOffline) {
+                try await deliver(ChatOutgoing(text: text, attachments: files, replyToId: replyToId))
+            }
+        }
         guard files.count > 1 else {
             let attachment = files.first
             return await sendOptimistically(text: text, attachment: attachment, replyToId: replyToId, clearsComposer: clearsComposer, waitsWhenOffline: waitsWhenOffline) {
