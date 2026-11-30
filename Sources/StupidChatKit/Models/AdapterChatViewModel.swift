@@ -1146,9 +1146,9 @@ public final class AdapterChatViewModel<Adapter: ChatAdapter>: ChatViewModel {
         onlineObserver = NotificationCenter.default.addObserver(forName: ChatReachability.didBecomeOnline, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
-                outboxRetryTask?.cancel()
-                outboxRetryTask = nil
-                outboxRetryCount = 0
+                self.outboxRetryTask?.cancel()
+                self.outboxRetryTask = nil
+                self.outboxRetryCount = 0
                 Task { await self.retryOutbox() }
             }
         }
