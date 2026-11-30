@@ -617,6 +617,19 @@ final class AdapterChatViewModelTests: XCTestCase {
         chat.disconnect()
     }
 
+    /// The typing row asks the network who a name is first, so an assistant that hasn't replied yet shows its
+    /// picture; names it doesn't know still come from the loaded messages.
+    func testTypingUserAsksTheAdapterBeforeTheMessages() async {
+        let adapter = FakeTypingAdapter()
+        adapter.pages = [[message(1)]]
+        let chat = makeChat(adapter)
+        await chat.connect()
+        XCTAssertEqual(chat.typingUser(named: "Assistant"), FakeTypingAdapter.assistant)
+        XCTAssertEqual(chat.typingUser(named: "Ada")?.id, "ada", "from the loaded messages")
+        XCTAssertNil(chat.typingUser(named: "Bo"))
+        chat.disconnect()
+    }
+
     func testReceiptsShowSentThenSeenOnTheUsersConfirmedMessages() async {
         let adapter = FakeReceiptsAdapter()
         adapter.pages = [[message(1, own: true), message(2), message(3, own: true)]]
@@ -1677,6 +1690,19 @@ private final class FakeReceiptsAdapter: FakeAdapter, ChatReadReceipts {
 
     func receipt(for message: ChatMessage) -> ChatReceipt? {
         (Int(message.id) ?? 0) <= seenUpTo ? .seen : .sent
+    }
+}
+
+@MainActor
+private final class FakeTypingAdapter: FakeAdapter, ChatTyping {
+    static let assistant = ChatUser(id: "assistant", name: "Assistant", avatarURL: URL(string: "https://example.com/assistant.png"))
+
+    var typingNames: [String] = []
+
+    func draftDidChange(_: String) {}
+
+    func typingUser(named name: String) -> ChatUser? {
+        name == Self.assistant.name ? Self.assistant : nil
     }
 }
 
