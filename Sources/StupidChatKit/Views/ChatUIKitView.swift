@@ -127,6 +127,8 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
     private var forwarding: ChatForward?
     private var editingMessage: ChatMessage?
     private var canAttach = false
+    /// Whether the chat has shown once it connected, when an empty one focuses the composer.
+    private var checkedEmptyFocus = false
     private let replyPreviewCancel = UIButton(type: .system)
     private var hasLater = false
     private var hasEarlier = false
@@ -269,6 +271,16 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
         if ProcessInfo.processInfo.isiOSAppOnMac, textView.isEditable, presentedViewController == nil {
             textView.becomeFirstResponder()
         }
+        focusComposerIfEmpty()
+    }
+
+    /// A chat with nothing in it yet opens ready to type, as a new conversation does in Messages: checked once, when
+    /// the chat is on screen and connected, so its history has loaded.
+    private func focusComposerIfEmpty() {
+        guard !checkedEmptyFocus, view.window != nil, viewModel.state == .connected else { return }
+        checkedEmptyFocus = true
+        guard viewModel.messages.isEmpty, !viewModel.hasEarlierMessages, textView.isEditable, presentedViewController == nil else { return }
+        textView.becomeFirstResponder()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
@@ -864,7 +876,10 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
             self?.state = state
             self?.refreshComposer()
             if state == .connected {
-                DispatchQueue.main.async { self?.reportVisibleRead() }
+                DispatchQueue.main.async {
+                    self?.reportVisibleRead()
+                    self?.focusComposerIfEmpty()
+                }
             }
         }.store(in: &cancellables)
         viewModel.$isSending.sink { [weak self] in self?.isSending = $0; self?.refreshComposer() }.store(in: &cancellables)

@@ -420,6 +420,38 @@ final class AdapterChatViewModelTests: XCTestCase {
         chat.disconnect()
     }
 
+    func testAnAlbumSendsItsFilesAsOneMessage() async {
+        let adapter = FakeAlbumAdapter()
+        adapter.acceptsAttachments = true
+        adapter.pages = [[message(1)]]
+        let chat = makeChat(adapter)
+        await chat.connect()
+        chat.draft = "Look"
+        chat.attachments = (1 ... 3).map(file)
+        await chat.send()
+        XCTAssertEqual(adapter.sent.map { $0.attachments.map(\.filename) }, [["1.txt", "2.txt", "3.txt"]])
+        XCTAssertEqual(adapter.sent.map(\.text), ["Look"])
+        XCTAssertTrue(chat.attachments.isEmpty)
+        XCTAssertFalse(chat.messages.contains(where: \.isSending))
+        chat.disconnect()
+    }
+
+    func testAFailedAlbumPutsEveryFileBack() async {
+        let adapter = FakeAlbumAdapter()
+        adapter.acceptsAttachments = true
+        adapter.failsSendAfter = 0
+        adapter.pages = [[message(1)]]
+        let chat = makeChat(adapter)
+        await chat.connect()
+        chat.draft = "Look"
+        chat.attachments = (1 ... 3).map(file)
+        await chat.send()
+        XCTAssertEqual(chat.attachments.map(\.filename), ["1.txt", "2.txt", "3.txt"])
+        XCTAssertEqual(chat.draft, "Look")
+        XCTAssertNotNil(chat.errorMessage)
+        chat.disconnect()
+    }
+
     func testMarkingReadMovesTheCountAtOnceAndSendsOnce() async throws {
         let adapter = FakeAdapter()
         adapter.pages = [[message(1), message(2), message(3)]]
@@ -1491,6 +1523,8 @@ private class FakeAdapter: ChatAdapter {
 
 /// Keeps what it last rendered, as network adapters do, and answers reactors from it.
 @MainActor
+private final class FakeAlbumAdapter: FakeAdapter, ChatAlbumSending {}
+
 private final class FakeRenderStateAdapter: FakeAdapter {
     private var rendered: Set<String> = []
 
