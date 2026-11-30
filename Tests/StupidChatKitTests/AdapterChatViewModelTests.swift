@@ -434,6 +434,40 @@ final class AdapterChatViewModelTests: XCTestCase {
         chat.disconnect()
     }
 
+    /// A chat opened with more unread than it loads reports its row's count until something is read: leaving it
+    /// unread mustn't drop the row to what was loaded, and reading any message reads everything before it.
+    func testAChatReadBelowItsLoadedMessagesReportsItsRowsCountUntilRead() async {
+        let adapter = FakeAdapter()
+        adapter.pages = [[message(98), message(99), message(100)]]
+        adapter.earlierPages = [[message(96), message(97)], [message(95)]]
+        let chat = makeChat(adapter)
+        chat.listedUnreadCount = 100
+        var reports: [String] = []
+        chat.summaryDidChange = { latest, _, unread, _ in reports.append("\(latest?.id ?? "-"):\(unread)") }
+        await chat.connect()
+        XCTAssertLessThan(chat.unreadCount, 100, "only loaded messages are counted in the chat")
+        XCTAssertEqual(reports.last, "100:100", "the row keeps the network's count")
+
+        chat.markRead(upTo: message(99))
+        XCTAssertEqual(reports.last, "100:1")
+        chat.disconnect()
+    }
+
+    /// Once the loaded messages reach the read position, the chat's own count is the whole count.
+    func testAChatWhoseUnreadAreAllLoadedReportsItsOwnCount() async {
+        let adapter = FakeAdapter()
+        adapter.readUpTo = 97
+        adapter.pages = [[message(97), message(98), message(99)]]
+        adapter.earlierPages = [[message(96)]]
+        let chat = makeChat(adapter)
+        chat.listedUnreadCount = 5
+        var reports: [String] = []
+        chat.summaryDidChange = { latest, _, unread, _ in reports.append("\(latest?.id ?? "-"):\(unread)") }
+        await chat.connect()
+        XCTAssertEqual(reports.last, "99:2")
+        chat.disconnect()
+    }
+
     func testMarkingReadAgainWithoutANewerMessageSkipsHistory() async {
         let adapter = FakeAdapter()
         adapter.pages = [[message(1), message(2), message(3)]]

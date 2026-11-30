@@ -436,17 +436,19 @@ public final class ChatListViewModel<Destination: Hashable & Codable & Sendable>
         staleRows.subtract(rows.map(\.id))
         followedChats = followedChats.filter { $0.value.viewModel != nil }
         for row in rows {
-            guard let viewModel = followedChats[row.id]?.viewModel, let latest = row.latestMessageId,
-                  latest != viewModel.latestMessageId
-            else { continue }
+            guard let viewModel = followedChats[row.id]?.viewModel else { continue }
+            viewModel.listedUnreadCount = row.unreadCount
+            guard let latest = row.latestMessageId, latest != viewModel.latestMessageId else { continue }
             viewModel.rowDidChange(latestMessageId: latest)
         }
     }
 
-    /// The row as its open chat last reported it, for updates the finishing load doesn't include.
+    /// The row as its open chat last reported it, for updates the finishing load doesn't include. Naming the same
+    /// latest message, the lower count is the newer one (see `keepingFollowedReadState`).
     private func keepingFollowedState(_ chat: Summary) -> Summary {
         guard let row = followedRows[chat.id] else { return chat }
-        return Self.updated(chat, latest: row.latest, body: row.body, unreadCount: row.unreadCount, unseenReactionCount: row.unseenReactionCount)
+        let unreadCount = row.latest.map { $0.id == chat.latestMessageId } == true ? min(row.unreadCount, chat.unreadCount) : row.unreadCount
+        return Self.updated(chat, latest: row.latest, body: row.body, unreadCount: unreadCount, unseenReactionCount: row.unseenReactionCount)
     }
 
     /// Keeps the chat's row current while it is open, so returning to the list shows its latest message and
@@ -456,6 +458,7 @@ public final class ChatListViewModel<Destination: Hashable & Codable & Sendable>
             viewModel.latestMessageId = viewModel.latestMessageId ?? (chats + archivedChats).first { $0.id == chatId }?.latestMessageId
         }
         followedChats[chatId] = WeakChat(viewModel: viewModel)
+        viewModel.listedUnreadCount = (chats + archivedChats).first { $0.id == chatId }?.unreadCount
         if let chat = chats.first(where: { $0.id == chatId }) {
             viewModel.isMuted = chat.isMuted
             viewModel.isArchived = false
@@ -556,12 +559,15 @@ public final class ChatListViewModel<Destination: Hashable & Codable & Sendable>
         rowsRebuilt(summaries)
     }
 
-    /// A rebuilt row of an open chat whose latest message the chat has already shown keeps the chat's counts: the
-    /// network built it from what it knew before the user read in the chat, such as a reload after the message
-    /// arrived that finished before the read mark did. A row with a newer latest message is the network's.
+    /// A rebuilt row of a followed chat whose latest message the chat has already shown keeps the chat's counts
+    /// where they're lower: the network may have built it from what it knew before the user read in the chat, such as
+    /// a reload after the message arrived that finished before the read mark did. Without a newer message the count
+    /// only falls, so a lower count from the network is newer than the chat's: the user read it elsewhere (in another
+    /// app, or after the chat closed), and keeping the chat's put the read chat back unread. A row with a newer latest
+    /// message is the network's.
     private func keepingFollowedReadState(_ chat: Summary) -> Summary {
         guard let row = followedRows[chat.id], let latest = row.latest, latest.id == chat.latestMessageId else { return chat }
-        return Self.updated(chat, latest: latest, body: row.body, unreadCount: row.unreadCount, unseenReactionCount: row.unseenReactionCount)
+        return Self.updated(chat, latest: latest, body: row.body, unreadCount: min(row.unreadCount, chat.unreadCount), unseenReactionCount: row.unseenReactionCount)
     }
 
     /// Rows rebuilt for chats with new messages, replacing those chats' rows. `accountId` names the account

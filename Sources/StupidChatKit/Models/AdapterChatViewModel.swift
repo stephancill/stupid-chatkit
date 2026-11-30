@@ -1342,6 +1342,17 @@ public final class AdapterChatViewModel<Adapter: ChatAdapter>: ChatViewModel {
         (adapter as? any ChatTyping)?.typingUser(named: name) ?? super.typingUser(named: name)
     }
 
+    /// While nothing has been read this visit and the oldest loaded message is still unread, the read position is
+    /// below the loaded history and the row's count is the network's, as Telegram keeps the server's count and only
+    /// subtracts what's read. Reading any message reads everything before it, so from then on the loaded count is
+    /// the whole count.
+    override var reportedUnreadCount: Int {
+        guard readLocally.isEmpty, let listed = listedUnreadCount, listed > unreadCount, window.hasEarlier,
+              let oldest = history.first(where: { $0.isUserMessage && !$0.isOwn && !$0.isDeleted }), isUnread(oldest)
+        else { return unreadCount }
+        return listed
+    }
+
     override func isAfterReadPosition(_ message: ChatMessage) -> Bool {
         adapter.isAfterReadPosition(message) && !readLocally.contains(message.id)
     }

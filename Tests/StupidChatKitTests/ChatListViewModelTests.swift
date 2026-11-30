@@ -255,6 +255,39 @@ final class ChatListViewModelTests: XCTestCase {
         XCTAssertEqual(list.chats.first?.unreadCount, 2, "a row with a newer message is the network's")
     }
 
+    /// Read elsewhere (in another app, or after the chat closed), the rebuilt row names the same latest message with
+    /// fewer unread: it's newer than what the chat reported, so the chat's count mustn't put it back.
+    func testARowReadElsewhereTakesTheNetworksLowerCount() async throws {
+        var listed = row("t", .telegram, minutesAgo: 1)
+        listed.latestMessageId = "2"
+        listed.unreadCount = 2
+        let provider = FakeProvider(network: .telegram, page: .init(chats: [listed], archived: []))
+        let list = makeList([(provider, "telegram")])
+        await list.load()
+        let chat = try ChatViewModel(network: .telegram, chatKey: "telegram|t", title: "t", subtitle: "", canReply: true, draftStore: ChatDraftStore(defaults: XCTUnwrap(UserDefaults(suiteName: "ChatListViewModelTests-\(UUID().uuidString)"))))
+        _ = list.follow(chat, chatId: "telegram|t")
+        XCTAssertEqual(chat.listedUnreadCount, 2)
+        let latest = ChatMessage(id: "2", sender: ChatUser(id: "u", name: "U", avatarURL: nil), timestamp: Date(), text: "hi", isOwn: false)
+        chat.summaryDidChange?(latest, "hi", 2, nil)
+
+        var read = listed
+        read.unreadCount = 0
+        list.updateChats([read], accountId: "telegram")
+        XCTAssertEqual(list.chats.first?.unreadCount, 0, "the open chat's count put the chat read elsewhere back unread")
+        XCTAssertEqual(chat.listedUnreadCount, 0, "the chat hears the network's count")
+
+        provider.isHeld = true
+        let loading = Task { await list.load() }
+        while !provider.isWaiting {
+            await Task.yield()
+        }
+        chat.summaryDidChange?(latest, "hi", 2, nil)
+        provider.page = .init(chats: [read], archived: [])
+        provider.release()
+        await loading.value
+        XCTAssertEqual(list.chats.first?.unreadCount, 0, "a load naming the same message with fewer unread is newer")
+    }
+
     /// An open chat's latest photo shows as the row's thumbnail, and text after it takes the thumbnail away.
     func testAnOpenChatsLatestPhotoBecomesTheRowsThumbnail() async throws {
         let list = makeList([(FakeProvider(network: .telegram, page: .init(chats: [row("t", .telegram, minutesAgo: 1)], archived: [])), "telegram")])

@@ -857,6 +857,24 @@ public class ChatViewModel: ObservableObject {
     /// nothing.
     public var latestMessageId: String?
 
+    /// The unread count of the chat's Chats row as its network last built it (`ChatListViewModel.follow`), which
+    /// counts messages the chat may not have loaded.
+    var listedUnreadCount: Int? {
+        didSet {
+            if listedUnreadCount != oldValue {
+                reportSummary()
+            }
+        }
+    }
+
+    /// The count the chat reports to its row: `unreadCount` counts only loaded history, so a chat that networks
+    /// track a read position for reports its row's count while that position is below what's loaded
+    /// (`AdapterChatViewModel`). Opening a chat with hundreds unread and leaving it otherwise dropped the row to
+    /// the few dozen loaded.
+    var reportedUnreadCount: Int {
+        unreadCount
+    }
+
     /// The chat's Chats row, rebuilt from the network, names a different latest message: an open chat that doesn't
     /// hold it loads the newest messages.
     func rowDidChange(latestMessageId: String) {
@@ -1632,7 +1650,7 @@ public class ChatViewModel: ObservableObject {
             return
         }
         let latest = hasLaterMessages ? nil : messages.last { $0.isUserMessage && !$0.isDeleted }
-        summaryDidChange(latest, latest.map(summaryBody), unreadCount, tracksUnseenReactions ? unseenReactionMessageIds.count : nil)
+        summaryDidChange(latest, latest.map(summaryBody), reportedUnreadCount, tracksUnseenReactions ? unseenReactionMessageIds.count : nil)
     }
 
     /// One line for the Chats list: the text with mentions by name, or what was shared.
