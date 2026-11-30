@@ -397,6 +397,15 @@ public protocol ChatTyping: ChatAdapter {
     var typingNames: [String] { get }
     /// Called as the user edits the draft.
     func draftDidChange(_ draft: String)
+    /// Who a typing name is, for the typing row's avatar, such as an assistant that hasn't replied yet. `nil` (the
+    /// default) leaves it to the chat: the newest loaded message by that name, or the one-to-one chat's person.
+    func typingUser(named name: String) -> ChatUser?
+}
+
+public extension ChatTyping {
+    func typingUser(named _: String) -> ChatUser? {
+        nil
+    }
 }
 
 /// `@` mentions in message text.
@@ -1231,6 +1240,10 @@ public final class AdapterChatViewModel<Adapter: ChatAdapter>: ChatViewModel {
         if let send = adapter.markRead(upTo: shown) {
             scheduleReadMarker(send)
         }
+    }
+
+    override func typingUser(named name: String) -> ChatUser? {
+        (adapter as? any ChatTyping)?.typingUser(named: name) ?? super.typingUser(named: name)
     }
 
     override func isAfterReadPosition(_ message: ChatMessage) -> Bool {
