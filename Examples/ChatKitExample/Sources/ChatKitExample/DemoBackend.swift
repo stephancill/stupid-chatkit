@@ -38,7 +38,32 @@ enum DemoBackend {
         emoji(":party:", "Party%20popper/3D/party_popper_3d.png", tags: ["celebrate"]),
     ].reduce(into: [:]) { $0[$1.key] = $1 }
 
+    static let playgroundId = "playground"
+
+    /// What the playground's history and replies are made of.
+    static let phrases = [
+        "ok", "that works", "on my way", "did you see the forecast for Saturday?", "haha yes",
+        "I think the trailhead lot fills up by eight, so we should leave early and grab coffee on the way",
+        "sending you the route now", "no rush", "🙌", "wait, which one?",
+        "The long version: we tried the north ridge first, turned around at the notch because of the wind, had lunch behind a boulder, and then did the whole east loop instead, which honestly turned out to be the better day.",
+        "sounds good to me", "can you bring the stove?", "I have the map", "👀", "let me check and get back to you",
+    ]
+
+    /// Six hundred messages over about nine days, so there are pages to load and days to scroll through.
+    static func playgroundHistory(_ now: Date) -> [ChatMessage] {
+        var messages = (0 ..< 600).map { index -> ChatMessage in
+            let sender = index % 5 < 2 ? you : maya
+            let minutes = Double(600 - index) * 22 + 5
+            let embeds = index % 41 == 7 ? [picture(1000 + index % 60, 900, 600)] : []
+            let replyTo = index % 17 == 9 ? "p\(index - 3)" : nil
+            return message("p\(index)", sender, now, minutes: minutes, embeds.isEmpty ? phrases[(index * 7) % phrases.count] : nil, embeds: embeds, replyTo: replyTo)
+        }
+        messages.append(message("p-help", maya, now, minutes: 1, "This chat answers back. Send anything for a reply, or one of these words: burst (eight messages in a row), photo, long, react, edit (I edit my last message), delete (I delete it)."))
+        return messages
+    }
+
     static let chats: [Chat] = [
+        Chat(id: playgroundId, title: "Playground 🛝", avatarURL: photo(237, 200, 200), presence: .online, messages: playgroundHistory),
         Chat(
             id: "climbing", title: "Climbing Crew 🧗", avatarURL: photo(1018, 200, 200), unreadCount: 3, isGroup: true, typing: ["Theo"],
             messages: { now in
@@ -244,7 +269,7 @@ final class DemoChatAdapter: ChatReactionSending, ChatCustomEmojis, ChatAudioPre
     private(set) var reactions: [String: [ChatReaction]]
     let acceptsReactions = true
     let customEmojis = DemoBackend.customEmojis
-    let typingNames: [String]
+    private(set) var typingNames: [String]
     let mentionPattern = try? NSRegularExpression(pattern: "@([a-z]+)")
     let mentionNames = Dictionary(uniqueKeysWithValues: DemoBackend.people.map { ($0.id, $0.name) })
     private let chat: DemoBackend.Chat
@@ -277,9 +302,24 @@ final class DemoChatAdapter: ChatReactionSending, ChatCustomEmojis, ChatAudioPre
         return ChatRecord(id: message.id, sortKey: order[message.id] ?? 0, version: version, data: Data(message.id.utf8))
     }
 
-    func fetch(_: ChatPageRequest) async throws -> ChatPage {
+    private var isPlayground: Bool {
+        chat.id == DemoBackend.playgroundId
+    }
+
+    /// The playground pages fifty messages at a time, the earlier ones after a moment, as a network would.
+    func fetch(_ request: ChatPageRequest) async throws -> ChatPage {
         let messages = catalog.values.sorted { order[$0.id, default: 0] < order[$1.id, default: 0] }
-        return ChatPage(records: messages.map(record), earlier: nil)
+        guard isPlayground else {
+            return ChatPage(records: messages.map(record), earlier: nil)
+        }
+        var page = messages
+        if case let .before(cursor) = request, let before = Int64(cursor.value) {
+            try await Task.sleep(for: .milliseconds(400))
+            page = messages.filter { order[$0.id, default: 0] < before }
+        }
+        page = Array(page.suffix(50))
+        let first = page.first.flatMap { order[$0.id] } ?? 0
+        return ChatPage(records: page.map(record), earlier: first > 0 ? ChatCursor(String(first)) : nil)
     }
 
     func render(_ records: [ChatRecord]) -> ChatRendering {
@@ -292,7 +332,66 @@ final class DemoChatAdapter: ChatReactionSending, ChatCustomEmojis, ChatAudioPre
         order[id] = (order.values.max() ?? 0) + 1
         sentIds.insert(id)
         try history?.write([record(ChatMessage(id: id, sender: DemoBackend.you, timestamp: Date(), text: message.text, replyToId: message.replyToId, isOwn: true))])
+        if isPlayground {
+            Task { await self.respond(to: message.text, id: id) }
+        }
         return id
+    }
+
+    // MARK: Playground
+
+    private func respond(to text: String, id: String) async {
+        try? await Task.sleep(for: .milliseconds(500))
+        // Read: the check becomes two.
+        sentIds.remove(id)
+        onChange?()
+        switch text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "burst":
+            for index in 1 ... 8 {
+                try? await Task.sleep(for: .milliseconds(280))
+                post(DemoBackend.phrases[(index * 5) % DemoBackend.phrases.count])
+            }
+        case "photo":
+            await type(for: 1000)
+            post(nil, embeds: [DemoBackend.picture(Int.random(in: 1000 ... 1060), 900, 600)])
+        case "long":
+            await type(for: 1500)
+            post(Array(repeating: DemoBackend.phrases[10], count: 3).joined(separator: " "))
+        case "react":
+            var list = reactions[id, default: []]
+            list.append(ChatReaction(emoji: ["❤️", "🔥", "😂", "👍"].randomElement() ?? "❤️", count: 1, includesYou: false))
+            reactions[id] = list
+            onChange?()
+        case "edit":
+            guard let last = lastReply else { return }
+            let edited = ChatMessage(id: last.id, sender: last.sender, timestamp: last.timestamp, text: (last.text ?? "") + " (edited: and here is a second thought that makes this bubble a few lines taller than it was)", embeds: last.embeds, replyToId: last.replyToId, isOwn: false, isEdited: true)
+            try? history?.write([record(edited)])
+        case "delete":
+            guard let last = lastReply else { return }
+            catalog[last.id] = nil
+            try? history?.delete(ids: [last.id])
+        default:
+            await type(for: 1200)
+            post(DemoBackend.phrases.randomElement() ?? "ok", replyTo: Bool.random() ? id : nil)
+        }
+    }
+
+    private var lastReply: ChatMessage? {
+        catalog.values.filter { !$0.isOwn }.max { order[$0.id, default: 0] < order[$1.id, default: 0] }
+    }
+
+    private func type(for milliseconds: Int) async {
+        typingNames = [DemoBackend.maya.name ?? "Maya"]
+        onChange?()
+        try? await Task.sleep(for: .milliseconds(milliseconds))
+        typingNames = []
+        onChange?()
+    }
+
+    private func post(_ text: String?, embeds: [ChatEmbed] = [], replyTo: String? = nil) {
+        let id = UUID().uuidString
+        order[id] = (order.values.max() ?? 0) + 1
+        try? history?.write([record(ChatMessage(id: id, sender: DemoBackend.maya, timestamp: Date(), text: text, embeds: embeds, replyToId: replyTo, isOwn: false))])
     }
 
     func receipt(for message: ChatMessage) -> ChatReceipt? {
