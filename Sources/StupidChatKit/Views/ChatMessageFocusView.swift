@@ -97,6 +97,13 @@ final class ChatMessageFocusController: UIViewController, UITextViewDelegate {
     private var grid: UIView?
     private var keyboardObserver: NSObjectProtocol?
     private var hasLaidOut = false
+    /// Keeps the overlay alive while it is on screen, since nothing presents it.
+    private var shown: ChatMessageFocusController?
+    private weak var appWindow: UIWindow?
+    private var safeInsets = UIEdgeInsets.zero
+    /// Whether the overlay is in the keyboard's window, where it covers the keyboard.
+    private var isOverKeyboard = false
+    private var keyboardHideObserver: NSObjectProtocol?
     private var isClosing = false
 
     private static let gap: CGFloat = 8
@@ -121,7 +128,53 @@ final class ChatMessageFocusController: UIViewController, UITextViewDelegate {
         self.didLift = didLift
         self.didClose = didClose
         super.init(nibName: nil, bundle: nil)
-        modalPresentationStyle = .overFullScreen
+    }
+
+    /// Shows the overlay over everything on screen, the keyboard included, as Telegram's context menu is.
+    ///
+    /// It isn't presented: presenting takes the keyboard away until the overlay closes, which left an empty stretch
+    /// of screen where it had been and brought it back with a jump. And an app's own windows can't draw over the
+    /// keyboard, whose window is a level above the highest an app's may have. So while the keyboard is up the
+    /// overlay goes into the keyboard's window (`ChatKeyboardWindow`, which reaches it through a private call),
+    /// where it covers and blurs the keyboard with the rest; otherwise, or where there is no such window, into the
+    /// chat's.
+    func show(over host: UIViewController, keyboardIsUp: Bool) {
+        guard let window = host.view.window else { return }
+        // Not a child of the chat either: a child's view has to be inside its parent's.
+        shown = self
+        appWindow = window
+        // The chat's window's, since the keyboard's has none of its own to speak of.
+        safeInsets = window.safeAreaInsets
+        let keyboardWindow = keyboardIsUp ? window.windowScene.flatMap(ChatKeyboardWindow.window(in:)) : nil
+        isOverKeyboard = keyboardWindow != nil
+        let container = keyboardWindow ?? window
+        // Both windows fill the screen. Their coordinates are never converted into one another: the keyboard's
+        // window is on another screen object, and UIKit answers such a conversion with a null rectangle.
+        view.frame = container.bounds
+        view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.accessibilityViewIsModal = true
+        container.addSubview(view)
+        if isOverKeyboard {
+            // Selecting the lifted text or searching reactions takes the keyboard from the composer: the overlay
+            // moves to the chat's window before the keyboard's goes with it.
+            keyboardHideObserver = NotificationCenter.default.addObserver(forName: UIResponder.keyboardWillHideNotification, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.moveToAppWindow() }
+            }
+        }
+        view.layoutIfNeeded()
+        lift()
+    }
+
+    private func moveToAppWindow() {
+        guard isOverKeyboard, let appWindow, shown != nil else { return }
+        isOverKeyboard = false
+        view.frame = appWindow.bounds
+        appWindow.addSubview(view)
+    }
+
+    /// The screen inside the chat's window's safe area.
+    private var safeFrame: CGRect {
+        view.bounds.inset(by: safeInsets).insetBy(dx: 0, dy: 8)
     }
 
     @available(*, unavailable)
@@ -139,6 +192,9 @@ final class ChatMessageFocusController: UIViewController, UITextViewDelegate {
         scrollView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         scrollView.contentInsetAdjustmentBehavior = .never
         scrollView.showsVerticalScrollIndicator = false
+        // A view whose layer draws nothing is passed over when a touch is delivered, though hit testing returns it,
+        // and in the keyboard's window the tap that closes the overlay has nowhere else to land.
+        scrollView.layer.contents = UIGraphicsImageRenderer(size: CGSize(width: 1, height: 1)).image { _ in }.cgImage
         let tap = UITapGestureRecognizer(target: self, action: #selector(tapOutside))
         tap.cancelsTouchesInView = false
         scrollView.addGestureRecognizer(tap)
@@ -193,8 +249,7 @@ final class ChatMessageFocusController: UIViewController, UITextViewDelegate {
         layOut()
     }
 
-    override func viewDidAppear(_ animated: Bool) {
-        super.viewDidAppear(animated)
+    private func lift() {
         didLift()
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         UIViewPropertyAnimator(duration: 0.5, dampingRatio: Self.liftDamping) { [self] in
@@ -210,7 +265,11 @@ final class ChatMessageFocusController: UIViewController, UITextViewDelegate {
     /// Keeps the bubble where it was when it fits between the panels, moving it only as far as they need, as a
     /// context menu moves its preview. Then sets everything back to where the press left it, for the lift to animate.
     private func layOut() {
-        let safe = view.safeAreaLayoutGuide.layoutFrame.insetBy(dx: 0, dy: 8)
+        var safe = safeFrame
+        if !isOverKeyboard {
+            // In the chat's window the keyboard, when it is up, is over the overlay: keep above it.
+            safe.size.height = min(safe.maxY, view.keyboardLayoutGuide.layoutFrame.minY - 8) - safe.minY
+        }
         let height = sourceFrame.height
         let above = reactions.map { $0.frame.height + Self.gap } ?? 0
         let below = actions.map { $0.frame.height + Self.gap } ?? 0
@@ -269,6 +328,7 @@ final class ChatMessageFocusController: UIViewController, UITextViewDelegate {
         textView.selectedTextRange = nil
         view.endEditing(true)
         keyboardObserver.map(NotificationCenter.default.removeObserver)
+        keyboardHideObserver.map(NotificationCenter.default.removeObserver)
         // The bubble's frame without its lifted scale, which the transform below replaces.
         let unscaled = CGRect(x: lifted.center.x - lifted.bounds.width / 2, y: lifted.center.y - lifted.bounds.height / 2, width: lifted.bounds.width, height: lifted.bounds.height)
         let current = lifted.superview?.convert(unscaled, to: view) ?? .zero
@@ -292,7 +352,9 @@ final class ChatMessageFocusController: UIViewController, UITextViewDelegate {
         }
         animator.addCompletion { [self] _ in
             didClose()
-            dismiss(animated: false, completion: completion)
+            view.removeFromSuperview()
+            shown = nil
+            completion?()
         }
         animator.startAnimation()
     }
@@ -372,7 +434,7 @@ final class ChatMessageFocusController: UIViewController, UITextViewDelegate {
     /// Beside the message, where there is more room for it, so the message stays in view; over it when neither side
     /// has room. Kept above the keyboard while searching.
     private func gridFrame(keyboardTop: CGFloat) -> CGRect {
-        let safe = view.safeAreaLayoutGuide.layoutFrame.insetBy(dx: 0, dy: 8)
+        let safe = safeFrame
         let bottom = min(safe.maxY, keyboardTop - 8)
         let message = lifted.convert(lifted.bounds, to: view)
         let width = min(safe.width - 24, 420)
@@ -528,5 +590,19 @@ struct ChatReminderDatePicker: View {
                 }
             }
         }
+    }
+}
+
+/// The window the system draws the keyboard in, which is the only place a view can be drawn over the keyboard: an
+/// app's own windows are held a level below it. UIKit doesn't offer it; it is reached as Telegram reaches it,
+/// through the window scene's keyboard scene delegate, by name.
+enum ChatKeyboardWindow {
+    @MainActor
+    static func window(in scene: UIWindowScene) -> UIWindow? {
+        let delegateSelector = NSSelectorFromString("keyboardSceneDelegate")
+        guard scene.responds(to: delegateSelector), let delegate = scene.perform(delegateSelector)?.takeUnretainedValue() as? NSObject else { return nil }
+        let windowSelector = NSSelectorFromString("keyboardWindow")
+        guard delegate.responds(to: windowSelector) else { return nil }
+        return delegate.perform(windowSelector)?.takeUnretainedValue() as? UIWindow
     }
 }

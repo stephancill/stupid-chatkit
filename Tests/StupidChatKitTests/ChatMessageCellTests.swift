@@ -4,7 +4,7 @@ import XCTest
 
 @MainActor
 final class ChatMessageCellTests: XCTestCase {
-    private func fittedHeight(of cell: UICollectionViewCell, width: CGFloat) -> CGFloat {
+    private func fittedHeight(of cell: ChatListRowView, width: CGFloat) -> CGFloat {
         cell.contentView.systemLayoutSizeFitting(
             CGSize(width: width, height: UIView.layoutFittingCompressedSize.height),
             withHorizontalFittingPriority: .required,
@@ -214,5 +214,12 @@ final class ChatMessageCellTests: XCTestCase {
             XCTAssertLessThanOrEqual(frame.maxX, bubble.frame.maxX)
             XCTAssertLessThanOrEqual(frame.maxY, height)
         }
+    }
+
+    /// A touch beside the bubble lands on the row, which is then asked about the list's scrolling too: it refuses only
+    /// its own swipe to reply.
+    func testARowLetsTheListScrollFromBesideItsBubble() {
+        let cell = ChatMessageCell(frame: CGRect(x: 0, y: 0, width: 390, height: 44))
+        XCTAssertTrue(cell.gestureRecognizerShouldBegin(UIScrollView().panGestureRecognizer))
     }
 }

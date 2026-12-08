@@ -293,6 +293,54 @@ final class ChatStoreTests: XCTestCase {
         try store.write([record(5)], chatKey: chat)
         XCTAssertEqual(count, 2)
     }
+
+    /// A chat on screen reads while another chat's page is being stored in the background.
+    func testAReadDoesNotWaitForAWriteInProgress() throws {
+        try store.apply(page(1 ... 3), for: .newest, chatKey: chat)
+        let writing = expectation(description: "the write is in its transaction")
+        let written = expectation(description: "the write finished")
+        let store = try XCTUnwrap(store), chat = chat
+        DispatchQueue.global().async {
+            try? store.update(id: "3", chatKey: chat) { record in
+                writing.fulfill()
+                Thread.sleep(forTimeInterval: 0.5)
+                return ChatRecord(id: record.id, sortKey: record.sortKey, version: 1, data: Data("edited".utf8))
+            }
+            written.fulfill()
+        }
+        wait(for: [writing], timeout: 2)
+        let start = Date()
+        XCTAssertEqual(try newestIds(), ["1", "2", "3"])
+        XCTAssertEqual(try store.record(id: "3", chatKey: chat)?.version, 0, "the read sees what is committed")
+        XCTAssertLessThan(Date().timeIntervalSince(start), 0.25, "the read waited for the write")
+        wait(for: [written], timeout: 2)
+        XCTAssertEqual(try store.record(id: "3", chatKey: chat)?.version, 1)
+    }
+
+    /// Writes that land off the main thread before it gets to them are heard once.
+    @MainActor
+    func testBackgroundWritesThatLandTogetherNotifyOnce() throws {
+        var count = 0
+        let observation = store.observe(chatKey: chat) { count += 1 }
+        let store = try XCTUnwrap(store), chat = chat
+        let records = (1 ... 20).map { record($0) }
+        let written = DispatchSemaphore(value: 0)
+        DispatchQueue.global().async {
+            for record in records {
+                try? store.write([record], chatKey: chat)
+            }
+            written.signal()
+        }
+        // The main thread is busy until every write is in.
+        written.wait()
+        XCTAssertEqual(count, 0)
+        let heard = expectation(description: "observers heard")
+        Task { @MainActor in heard.fulfill() }
+        wait(for: [heard], timeout: 2)
+        XCTAssertEqual(count, 1)
+        XCTAssertEqual(try newestIds().count, 20)
+        observation.cancel()
+    }
 }
 
 private extension ChatPage {

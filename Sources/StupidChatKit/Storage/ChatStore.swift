@@ -8,7 +8,9 @@ import Foundation
 /// every launch). The newest chunk records the epoch it was last known to reach the newest message in, so a live
 /// event in the same epoch continues it and one in a later epoch starts a new chunk with a gap below.
 ///
-/// Thread-safe; writes notify observers on the main actor.
+/// Thread-safe. Writes go through one connection, one transaction at a time; reads have a connection of their own,
+/// so the chat on screen never waits for a page another chat is storing in the background (the write-ahead log lets
+/// a read run beside a write). Writes notify observers on the main actor, once for writes that land together.
 public final class ChatStore: @unchecked Sendable {
     public struct Chunk: Hashable, Sendable {
         public let id: Int64
@@ -68,8 +70,19 @@ public final class ChatStore: @unchecked Sendable {
     }
 
     public let url: URL
-    private let database: ChatDatabase
+    private let writer: ChatDatabase
+    private let reader: ChatDatabase
     private let lock = NSLock()
+    private let readLock = NSLock()
+    /// The reads' connection inside `reading`, else the writes'.
+    private var database: ChatDatabase {
+        Thread.current.threadDictionary[readerKey] as? ChatDatabase ?? writer
+    }
+
+    private let readerKey = "ChatStore.reader.\(UUID().uuidString)"
+    private let notifyLock = NSLock()
+    /// Chats written off the main thread that observers haven't heard about yet.
+    private var unannounced: Set<String> = []
     private let launchId = UUID().uuidString
     private var epochs: [String: Int] = [:]
     /// Raised for every account at once (`raiseEpochs()`).
@@ -92,8 +105,11 @@ public final class ChatStore: @unchecked Sendable {
     public init(url: URL = ChatStore.defaultURL(), darwinNotificationName: String? = nil) throws {
         self.url = url
         darwinName = darwinNotificationName
-        database = try ChatDatabase(url: url)
-        try database.execute("PRAGMA journal_mode=WAL")
+        writer = try ChatDatabase(url: url)
+        try writer.execute("PRAGMA journal_mode=WAL")
+        reader = try ChatDatabase(url: url)
+        try reader.execute("PRAGMA query_only=1")
+        let database = writer
         try database.execute("PRAGMA synchronous=NORMAL")
         try database.execute(Self.schema)
         let columns = try database.rows("PRAGMA table_info(record)", map: { $0.text(1) ?? "" })
@@ -265,7 +281,7 @@ public final class ChatStore: @unchecked Sendable {
 
     /// Stored chats whose key ends with `suffix`, such as one chat's under each account that has it.
     public func chatKeys(endingWith suffix: String) throws -> [String] {
-        try locked {
+        try reading {
             try database.rows("SELECT key FROM chat WHERE key LIKE ? ESCAPE '\\'", [.text("%" + Self.escapedLike(suffix))], map: { $0.text(0) ?? "" })
         }
     }
@@ -307,16 +323,16 @@ public final class ChatStore: @unchecked Sendable {
     // MARK: Reading
 
     public func record(id: String, chatKey: String) throws -> ChatRecord? {
-        try locked { try storedRecord(id: id, chat: chatKey) }
+        try reading { try storedRecord(id: id, chat: chatKey) }
     }
 
     /// The records related to these, wherever they are stored.
     public func related(to ids: [String], chatKey: String) throws -> [ChatRecord] {
-        try locked { try relatedRecords(to: ids, chat: chatKey) }
+        try reading { try relatedRecords(to: ids, chat: chatKey) }
     }
 
     public func newestChunk(chatKey: String) throws -> Chunk? {
-        try locked { try newest(chat: chatKey) }
+        try reading { try newest(chat: chatKey) }
     }
 
     /// Whether the newest stored messages are the chat's newest: the newest chunk holds the network's latest message
@@ -345,7 +361,7 @@ public final class ChatStore: @unchecked Sendable {
 
     /// The window at a position: from its anchor (or the newest `count` messages) up to its upper bound.
     public func window(chatKey: String, at position: WindowPosition) throws -> Window {
-        try locked {
+        try reading {
             if let anchorId = position.anchorId,
                let anchor = try database.first(
                    "SELECT chunk, sort FROM record WHERE chat = ? AND id = ? AND relates IS NULL",
@@ -366,7 +382,7 @@ public final class ChatStore: @unchecked Sendable {
 
     /// A window of about `count` messages around a stored one; `nil` when it isn't stored.
     public func position(around messageId: String, count: Int, chatKey: String) throws -> WindowPosition? {
-        try locked {
+        try reading {
             guard let anchor = try database.first(
                 "SELECT chunk, sort FROM record WHERE chat = ? AND id = ? AND relates IS NULL",
                 [.text(chatKey), .text(messageId)], map: { ($0.int(0), $0.int(1)) },
@@ -388,7 +404,7 @@ public final class ChatStore: @unchecked Sendable {
     public func position(extending position: WindowPosition, earlierBy count: Int, chatKey: String) throws -> WindowPosition {
         let window = try window(chatKey: chatKey, at: position)
         guard let chunk = window.chunk, let oldest = window.oldestMessage else { return position }
-        let anchorId = try locked {
+        let anchorId = try reading {
             try database.first(
                 "SELECT id FROM (SELECT id, sort FROM record WHERE chat = ? AND chunk = ? AND relates IS NULL AND (sort < ? OR (sort = ? AND id < ?)) ORDER BY sort DESC, id DESC LIMIT ?) ORDER BY sort ASC, id ASC LIMIT 1",
                 [.text(chatKey), .int(chunk.id), .int(oldest.sortKey), .int(oldest.sortKey), .text(oldest.id), .int(Int64(count))], map: { $0.text(0) },
@@ -404,7 +420,7 @@ public final class ChatStore: @unchecked Sendable {
     public func position(extending position: WindowPosition, laterBy count: Int, chatKey: String) throws -> WindowPosition {
         let window = try window(chatKey: chatKey, at: position)
         guard let chunk = window.chunk, let newest = window.newestMessage, let oldest = window.oldestMessage else { return position }
-        let upper = try locked {
+        let upper = try reading {
             try database.first(
                 "SELECT sort FROM record WHERE chat = ? AND chunk = ? AND relates IS NULL AND sort > ? ORDER BY sort ASC, id ASC LIMIT 1 OFFSET ?",
                 [.text(chatKey), .int(chunk.id), .int(newest.sortKey), .int(Int64(max(count, 1) - 1))], map: { $0.int(0) },
@@ -417,7 +433,7 @@ public final class ChatStore: @unchecked Sendable {
 
     /// What the chat's adapter keeps between visits (names, read positions, …).
     public func state(chatKey: String) throws -> Data? {
-        try locked {
+        try reading {
             try database.first("SELECT state FROM chat WHERE key = ?", [.text(chatKey)], map: { $0.blob(0) }) ?? nil
         }
     }
@@ -451,7 +467,7 @@ public final class ChatStore: @unchecked Sendable {
 
     /// The chat's messages waiting to send, oldest first.
     func outbox(chatKey: String) throws -> [ChatOutboxItem] {
-        try locked {
+        try reading {
             try database.rows("SELECT payload FROM outbox WHERE chat = ? ORDER BY created ASC", [.text(chatKey)]) { row in
                 try PropertyListDecoder().decode(ChatOutboxItem.self, from: row.blob(0) ?? Data())
             }
@@ -464,7 +480,7 @@ public final class ChatStore: @unchecked Sendable {
 
     /// Chats with messages waiting to send.
     public func chatKeysWithQueuedMessages() throws -> [String] {
-        try locked { try database.rows("SELECT DISTINCT chat FROM outbox", map: { $0.text(0) ?? "" }) }
+        try reading { try database.rows("SELECT DISTINCT chat FROM outbox", map: { $0.text(0) ?? "" }) }
     }
 
     // MARK: Transcripts
@@ -472,7 +488,7 @@ public final class ChatStore: @unchecked Sendable {
     /// Voice messages' transcripts, by message id. Not by the embed's preview id, which can change: Telegram's
     /// names a file reference the network replaces.
     public func transcripts(chatKey: String) throws -> [String: ChatTranscript] {
-        let rows = try locked {
+        let rows = try reading {
             try database.rows("SELECT message, text, locale FROM voice_transcript WHERE chat = ?", [.text(chatKey)]) { row in
                 (row.text(0) ?? "", ChatTranscript(text: row.text(1) ?? "", locale: row.text(2) ?? ""))
             }
@@ -559,9 +575,24 @@ public final class ChatStore: @unchecked Sendable {
         }
         if Thread.isMainThread {
             MainActor.assumeIsolated { notify(keys) }
-        } else {
-            Task { @MainActor in notify(keys) }
+            return
         }
+        // Writes that land before the main thread gets to them are heard once: each chat reads its window again
+        // per notification, however many pages and live records went in.
+        notifyLock.lock()
+        let isScheduled = !unannounced.isEmpty
+        unannounced.formUnion(keys)
+        notifyLock.unlock()
+        guard !isScheduled else { return }
+        Task { @MainActor in notify(takeUnannounced()) }
+    }
+
+    private func takeUnannounced() -> Set<String> {
+        notifyLock.lock()
+        defer { notifyLock.unlock() }
+        let keys = unannounced
+        unannounced = []
+        return keys
     }
 
     @MainActor
@@ -617,6 +648,17 @@ public final class ChatStore: @unchecked Sendable {
     private func locked<T>(_ body: () throws -> T) rethrows -> T {
         lock.lock()
         defer { lock.unlock() }
+        return try body()
+    }
+
+    /// Runs reads on their own connection, beside whatever is being written.
+    private func reading<T>(_ body: () throws -> T) rethrows -> T {
+        readLock.lock()
+        Thread.current.threadDictionary[readerKey] = reader
+        defer {
+            Thread.current.threadDictionary.removeObject(forKey: readerKey)
+            readLock.unlock()
+        }
         return try body()
     }
 

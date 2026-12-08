@@ -1,9 +1,20 @@
 import SwiftUI
 import UIKit
 
-/// A day's date in a small glass capsule, heading its messages. Headers pin to the top while their day scrolls
-/// past, as in Telegram, and the pinned one fades out once scrolling stops.
-final class ChatDateHeaderView: UICollectionReusableView {
+/// A row of the message list (`ChatListView`), which measures it from its constraints at the list's width.
+class ChatListRowView: UIView {
+    /// What a row's content is added to and laid out against.
+    var contentView: UIView {
+        self
+    }
+
+    /// Called as the row leaves the list, before it shows another.
+    func prepareForReuse() {}
+}
+
+/// A day's date in a small glass capsule, heading its messages: a row above the day's first message, and the same
+/// capsule pinned to the top while the day scrolls past, as in Telegram, which fades out once scrolling stops.
+final class ChatDateHeaderView: ChatListRowView {
     private let glass = ChatGlass.make(cornerRadius: 13)
     private let label = UILabel()
 
@@ -52,10 +63,9 @@ final class ChatDateHeaderView: UICollectionReusableView {
 }
 
 /// The boundary above the first unread message: a hairline either side of a "New Messages" label.
-final class ChatUnreadDividerCell: UICollectionViewListCell {
+final class ChatUnreadDividerCell: ChatListRowView {
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundConfiguration = .clear()
         let label = UILabel()
         label.text = "New Messages"
         label.font = UIFont.preferredFont(forTextStyle: .footnote).withWeight(.semibold)
@@ -95,7 +105,7 @@ final class ChatUnreadDividerCell: UICollectionViewListCell {
 
 /// Others typing, as the last row: an incoming bubble with three pulsing dots, like Messages, beside the first
 /// typer's avatar where a message's sits. Chats that head bubbles with names say who above it.
-final class ChatTypingCell: UICollectionViewListCell {
+final class ChatTypingCell: ChatListRowView {
     private let avatarView = ChatAvatarView()
     private let nameLabel = UILabel()
     private let bubble = UIView()
@@ -103,7 +113,6 @@ final class ChatTypingCell: UICollectionViewListCell {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundConfiguration = .clear()
         nameLabel.font = .preferredFont(forTextStyle: .footnote)
         nameLabel.textColor = .secondaryLabel
         nameLabel.lineBreakMode = .byTruncatingTail
@@ -229,7 +238,7 @@ enum ChatMessageStatus: Equatable {
     case seen
 }
 
-final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelegate, UIContextMenuInteractionDelegate {
+final class ChatMessageCell: ChatListRowView, UIGestureRecognizerDelegate, UIContextMenuInteractionDelegate {
     struct Actions {
         var canReply = false
         var reply: () -> Void = {}
@@ -391,6 +400,7 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
     private static let replyThreshold: CGFloat = 64
     private static let maxSwipe: CGFloat = 110
     private let replyHaptic = UIImpactFeedbackGenerator(style: .medium)
+    private weak var swipePan: UIPanGestureRecognizer?
     private var swipeAnimator: UIViewPropertyAnimator?
     private var swipeStartOffset: CGFloat = 0
     private var swipeOffset: CGFloat = 0
@@ -407,7 +417,6 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundConfiguration = .clear()
 
         bubble.layer.cornerRadius = 18
         bubble.layer.cornerCurve = .continuous
@@ -512,6 +521,7 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
             replyIcon.centerYAnchor.constraint(equalTo: bubble.centerYAnchor),
         ])
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handleSwipe(_:)))
+        swipePan = pan
         pan.delegate = self
         // A two-finger horizontal scroll on a trackpad, such as on a Mac, swipes too.
         pan.allowedScrollTypesMask = .continuous
@@ -609,7 +619,9 @@ final class ChatMessageCell: UICollectionViewListCell, UIGestureRecognizerDelega
 
     /// Only a leftward, mostly horizontal drag starts a reply, so vertical scrolling and the back swipe still work.
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        guard let pan = gestureRecognizer as? UIPanGestureRecognizer else {
+        // A view is also asked about other views' recognizers when a touch lands on it, such as the list's scrolling
+        // for a touch beside the bubble: only the swipe is this row's to refuse.
+        guard let pan = gestureRecognizer as? UIPanGestureRecognizer, pan === swipePan else {
             return super.gestureRecognizerShouldBegin(gestureRecognizer)
         }
         guard actions.canReply else { return false }

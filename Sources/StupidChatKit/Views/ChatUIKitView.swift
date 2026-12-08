@@ -33,32 +33,35 @@ struct ChatUIKitView: UIViewControllerRepresentable {
     }
 }
 
-final class ChatViewController: UIViewController, UICollectionViewDelegate, UITextViewDelegate,
-    PHPickerViewControllerDelegate, UIDocumentPickerDelegate, UIDropInteractionDelegate, UICollectionViewDropDelegate,
+final class ChatViewController: UIViewController, UITextViewDelegate,
+    PHPickerViewControllerDelegate, UIDocumentPickerDelegate, UIDropInteractionDelegate, UIContextMenuInteractionDelegate,
     UIImagePickerControllerDelegate, UINavigationControllerDelegate, UIPopoverPresentationControllerDelegate
 {
-    /// One section per calendar day, headed by its date (`ChatDateHeaderView`).
-    private enum Section: Hashable {
-        /// The start of the day.
-        case day(Date)
+    /// The list's rows: a day's date (`ChatDateHeaderView`) before its messages, the "New Messages" divider before
+    /// the first unread one, and others typing after the newest.
+    private enum RowKind {
+        static let message = "message"
+        static let day = "day"
+        static let divider = "divider"
+        static let typing = "typing"
     }
 
-    private enum Item: Hashable {
-        case message(String)
-        case unreadDivider
-        /// Others typing, after the newest message.
-        case typing
-    }
+    private static let dividerRow = "divider"
+    private static let typingRow = "typing"
 
     private let viewModel: ChatViewModel
-    /// The width messages were last configured at.
-    private var configuredWidth: CGFloat?
     var showProfile: (ChatUser) -> Void = { _ in }
     var goBack: () -> Void = {}
     private var cancellables = Set<AnyCancellable>()
-    private var collectionView: UICollectionView!
-    private var contentSizeObservation: NSKeyValueObservation?
-    private var dataSource: UICollectionViewDiffableDataSource<Section, Item>!
+    private let list = ChatListView()
+    /// The day each day row heads, and the day row each message row is under.
+    private var days: [String: Date] = [:]
+    private var dayRowByRow: [String: String] = [:]
+    /// The date of the day at the top of the screen, over the messages, while its own row is scrolled away.
+    private let floatingDateHeader = ChatDateHeaderView()
+    /// A change that replaces every message, held for a turn so a jump that follows it moves the list once.
+    private var pendingReplacement: (rows: [String], changed: Set<String>, previousNewest: Date?)?
+    private var scrollsToLatestAfterReplacement = false
     private var messagesById: [String: ChatMessage] = [:]
     private var orderedMessages: [ChatMessage] = []
     private var indexById: [String: Int] = [:]
@@ -97,11 +100,8 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
     private let olderMatchButton = UIButton(type: .system)
     private let newerMatchButton = UIButton(type: .system)
     private var inputRow: UIStackView!
-    /// Read from the current layout: a list that fits on screen never scrolls, so a value kept from the last
-    /// scroll could be one from before the view had its size.
     private var isNearBottom: Bool {
-        let visibleBottom = collectionView.contentOffset.y + collectionView.bounds.height - collectionView.adjustedContentInset.bottom
-        return visibleBottom >= collectionView.contentSize.height - 80
+        (list.distanceFromBottom ?? .infinity) < 80
     }
 
     /// Follows the newest message: set when the room opens at the bottom or the user scrolls back down,
@@ -111,10 +111,6 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
     /// arrive after the cached first frame change cell heights above it. Cleared once the user scrolls.
     private var isAnchoredToDivider = false
     private var hasScrolledInitially = false
-    private var defersShortContentInset = false
-    /// Set while `scrollToDivider` or `scrollToBottom` move the list in passes: a pass made from cells still being
-    /// measured can land short of the bottom, which flashed the jump-to-latest button on a cold open.
-    private var isRepositioning = false
 
     // Latest published composer state; @Published emits in willSet, so the view model still holds old values.
     private var state: ChatConnectionState = .connecting
@@ -233,6 +229,13 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
     private var showsStickerPanel = false
     /// The last on-screen keyboard's height, which the sticker panel takes.
     private var keyboardHeight: CGFloat = 0
+    /// The composer sits on the keyboard.
+    private lazy var composerBottom = composer.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -8)
+    /// Holds the composer where the keyboard had it while a message is lifted; see `holdComposerForFocus()`.
+    private var composerHeld: NSLayoutConstraint?
+    private var keyboardReturnObserver: NSObjectProtocol?
+    /// Whether the composer had the keyboard when a message was lifted, to give it back if the overlay took it.
+    private var wasEditingBeforeFocus = false
     private let pillStack = UIStackView()
     private var textViewHeight: NSLayoutConstraint!
     private let maxComposerLines: CGFloat = 5
@@ -252,7 +255,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
-        configureCollectionView()
+        configureList()
         configureComposer()
         configureJumpToLatestButton()
         configureUnseenReactionsButton()
@@ -298,138 +301,39 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        reconfigureForWidthIfNeeded()
         performInitialScrollIfNeeded()
         updateTextViewHeight()
         updateContentInsetForComposer()
-        updateTopInsetForShortContent()
-        reanchorIfPinned()
     }
 
     // MARK: - Layout
 
-    private func configureCollectionView() {
-        var configuration = UICollectionLayoutListConfiguration(appearance: .plain)
-        configuration.showsSeparators = false
-        configuration.backgroundColor = .clear
-        configuration.headerMode = .supplementary
-        let layout = UICollectionViewCompositionalLayout { _, environment in
-            let section = NSCollectionLayoutSection.list(using: configuration, layoutEnvironment: environment)
-            for header in section.boundarySupplementaryItems {
-                header.pinToVisibleBounds = true
-                header.zIndex = 2
-            }
-            return section
-        }
-        collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
-        collectionView.delegate = self
-        collectionView.keyboardDismissMode = .interactive
+    private func configureList() {
+        list.delegate = self
+        let scrollView = list.scrollView
+        scrollView.keyboardDismissMode = .interactive
         // Tapping the messages dismisses the keyboard; touches still reach links, images and reactions.
         let dismissTap = UITapGestureRecognizer(target: self, action: #selector(dismissKeyboard))
         dismissTap.cancelsTouchesInView = false
-        collectionView.addGestureRecognizer(dismissTap)
+        scrollView.addGestureRecognizer(dismissTap)
         // On a Mac a click and drag selects text, so messages lift only on a right-click.
         if !ProcessInfo.processInfo.isiOSAppOnMac {
-            collectionView.addGestureRecognizer(messagePress)
-            collectionView.addGestureRecognizer(messageLift)
+            scrollView.addGestureRecognizer(messagePress)
+            scrollView.addGestureRecognizer(messageLift)
         }
-        collectionView.showsVerticalScrollIndicator = false
+        list.addInteraction(UIContextMenuInteraction(delegate: self))
         if #available(iOS 26.0, *) {
             // UIKit's equivalent of `.scrollEdgeEffectStyle(.soft, for: .top)`: messages soften under the bar.
-            collectionView.topEdgeEffect.style = .soft
+            scrollView.topEdgeEffect.style = .soft
         }
-        collectionView.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(collectionView)
-        contentSizeObservation = collectionView.observe(\.contentSize) { [weak self] _, _ in
-            MainActor.assumeIsolated { self?.updateTopInsetForShortContent() }
-        }
+        list.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(list)
+        setContentScrollView(scrollView)
 
-        let messageRegistration = UICollectionView.CellRegistration<ChatMessageCell, String> { [weak self] cell, _, id in
-            guard let self, let message = messagesById[id], let index = indexById[id] else { return }
-            let layout = bubbleLayout(at: index)
-            let reply = message.replyToId.map(replyQuote(for:))
-            prefetchReactorAvatars(on: message)
-            // The flight is keyed by item, which stays the sending copy's id once the network confirms the message: a
-            // confirmation arriving mid-flight must keep the cell hidden under the flying bubble.
-            cell.bubbleView.alpha = id == focusedMessageId || itemKey(for: id) == flyingKey ? 0 : 1
-            let availableWidth = collectionView.bounds.width > 0 ? collectionView.bounds.width : view.bounds.width
-            configuredWidth = availableWidth
-            cell.configure(
-                message: message,
-                layout: layout,
-                reply: reply,
-                avatarURL: layout.showsAvatar ? viewModel.avatarURL(for: message.sender) : nil,
-                body: attributedBody(for: message, isOwn: layout.isOwn),
-                embeds: message.isDeleted ? [] : message.embeds,
-                reactions: message.isDeleted ? [] : reactionTotals[id] ?? [],
-                actions: ChatMessageCell.Actions(
-                    canReply: viewModel.canReply && !viewModel.isQuickLook && message.isUserMessage && !message.isDeleted,
-                    reply: { [weak self] in self?.beginReply(to: id) },
-                    toggleReaction: { [weak self] emoji in self?.toggleReaction(emoji, on: id) },
-                    showReplyTarget: { [weak self] in
-                        // A quote whose original the server no longer keeps has nowhere to go.
-                        guard let self, let target = message.replyToId, !viewModel.isUnavailableReference(target) else { return }
-                        Task { await self.viewModel.jump(to: target) }
-                    },
-                    reactionMenu: { [weak self] emoji in self?.reactionMenu(pressed: emoji, on: id) },
-                    showProfile: { [weak self] in self?.showProfile(message.sender) },
-                    showImage: { [weak self] url, alt, image in
-                        guard let self, !openInAppViewer(url, of: id) else { return }
-                        present(ChatImageViewerController(url: url, image: image, alt: alt), animated: true)
-                    },
-                    playVideo: { [weak self] url in
-                        guard let self, !openInAppViewer(url, of: id) else { return }
-                        playVideo(url)
-                    },
-                    openFile: { [weak self] url, filename in await self?.openFile(url, filename: filename) },
-                    audioPlayer: audioPlayer,
-                    previewURL: { [weak self] id in await self?.viewModel.audioPreviewURL(for: id) },
-                    transcription: { [weak self] previewId in self?.transcription(of: previewId, in: id) },
-                    showMentionedUser: { [weak self] userId in
-                        // The profile fills in what the network knows about the user.
-                        self?.showProfile(ChatUser(id: userId, name: nil, avatarURL: nil))
-                    },
-                    openLink: { [weak self] url in self?.openLink(url) },
-                    revealSpoilers: { [weak self] in self?.revealSpoilers(of: id) },
-                    isEmbedExpanded: { [weak self] index in self?.expandedEmbeds.contains("\(id)|\(index)") ?? false },
-                    toggleEmbed: { [weak self] index in self?.toggleEmbed(index, of: id) },
-                    customEmoji: { [weak self] key in self?.viewModel.customEmojis[key] },
-                    customEmojiImageDidLoad: { [weak self] in self?.customEmojiImagesDidLoad() },
-                    canUseButton: { [weak self] button in self?.viewModel.canUse(button, on: message) ?? false },
-                    useButton: { [weak self] button in await self?.use(button, on: id) },
-                ),
-                status: status(of: message),
-                statusKey: itemKey(for: id),
-                reminderDue: message.isDeleted ? nil : reminderDates[id],
-                availableWidth: availableWidth,
-            )
-        }
-        let dividerRegistration = UICollectionView.CellRegistration<ChatUnreadDividerCell, Item> { _, _, _ in }
-        let typingRegistration = UICollectionView.CellRegistration<ChatTypingCell, Item> { [weak self] cell, _, _ in
-            guard let self else { return }
-            let user = typingNames.first.flatMap { self.viewModel.typingUser(named: $0) }
-            cell.configure(names: typingNames, user: user, avatarURL: user.flatMap { self.viewModel.avatarURL(for: $0) }, showsNames: viewModel.showsSenderNames)
-        }
-        dataSource = UICollectionViewDiffableDataSource(collectionView: collectionView) { collectionView, indexPath, item in
-            switch item {
-            case let .message(key):
-                collectionView.dequeueConfiguredReusableCell(using: messageRegistration, for: indexPath, item: self.messageId(forKey: key))
-            case .unreadDivider:
-                collectionView.dequeueConfiguredReusableCell(using: dividerRegistration, for: indexPath, item: item)
-            case .typing:
-                collectionView.dequeueConfiguredReusableCell(using: typingRegistration, for: indexPath, item: item)
-            }
-        }
-        let headerRegistration = UICollectionView.SupplementaryRegistration<ChatDateHeaderView>(
-            elementKind: UICollectionView.elementKindSectionHeader,
-        ) { [weak self] header, _, indexPath in
-            guard let self, case let .day(day) = dataSource.sectionIdentifier(for: indexPath.section) else { return }
-            header.configure(day: day)
-            header.alpha = 1
-        }
-        dataSource.supplementaryViewProvider = { collectionView, _, indexPath in
-            collectionView.dequeueConfiguredReusableSupplementary(using: headerRegistration, for: indexPath)
-        }
+        floatingDateHeader.alpha = 0
+        floatingDateHeader.isUserInteractionEnabled = false
+        floatingDateHeader.isAccessibilityElement = false
+        view.addSubview(floatingDateHeader)
 
         // History loads as the user nears either end; a small spinner under the title shows it is coming.
         historySpinner.hidesWhenStopped = true
@@ -616,32 +520,30 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
         view.addSubview(composer)
         view.addSubview(composerMenuButton)
         pinComposerMenuButton()
-        // One drop target for the whole chat: the composer's own text drop would otherwise take drops over it, and
-        // the message list has a drop interaction of its own that takes drops over the messages.
+        // One drop target for the whole chat: the composer's own text drop would otherwise take drops over it.
         for interaction in textView.interactions where interaction is UIDropInteraction {
             textView.removeInteraction(interaction)
         }
         view.addInteraction(UIDropInteraction(delegate: self))
-        collectionView.dropDelegate = self
         configureDropHighlight()
         if #available(iOS 26.0, *) {
             // The same soft edge as under the navigation bar, extended up behind the floating composer.
-            collectionView.bottomEdgeEffect.style = .soft
+            list.scrollView.bottomEdgeEffect.style = .soft
             let edgeElement = UIScrollEdgeElementContainerInteraction()
-            edgeElement.scrollView = collectionView
+            edgeElement.scrollView = list.scrollView
             edgeElement.edge = .bottom
             composer.addInteraction(edgeElement)
         }
 
         NSLayoutConstraint.activate([
-            collectionView.topAnchor.constraint(equalTo: view.topAnchor),
-            collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            collectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            list.topAnchor.constraint(equalTo: view.topAnchor),
+            list.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            list.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            list.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
             composer.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
             composer.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12),
-            composer.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor, constant: -8),
+            composerBottom,
 
             placeholderLabel.leadingAnchor.constraint(equalTo: textView.leadingAnchor, constant: 5),
             placeholderLabel.topAnchor.constraint(equalTo: textView.topAnchor, constant: 8),
@@ -763,51 +665,73 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
         searchQuery = query.map(ChatSearch.normalized).flatMap { $0.isEmpty ? nil : $0 }
         guard searchQuery != previous else { return }
         attributedCache.removeAll()
-        var snapshot = dataSource.snapshot()
-        let changed = snapshot.itemIdentifiers.filter { item in
-            guard case let .message(key) = item, let message = messagesById[messageId(forKey: key)] else { return false }
+        reconfigure(messageRows { _, message in
             let text = viewModel.searchableText(of: message)
             return [previous, searchQuery].contains { $0.map { !ChatSearch.ranges(of: $0, in: text).isEmpty } ?? false }
-        }
-        guard !changed.isEmpty else { return }
-        snapshot.reconfigureItems(changed)
-        applyKeepingBottom(snapshot)
+        })
     }
 
     /// Messages scroll under the floating composer, so the list's bottom inset tracks its top edge.
+    private var composerInset: CGFloat {
+        max(0, view.bounds.maxY - composer.frame.minY + 8 - view.safeAreaInsets.bottom)
+    }
+
     private func updateContentInsetForComposer() {
-        let overlap = view.bounds.maxY - composer.frame.minY + 8 - view.safeAreaInsets.bottom
-        let inset = max(0, overlap)
-        guard collectionView.contentInset.bottom != inset else { return }
-        collectionView.contentInset.bottom = inset
-        collectionView.verticalScrollIndicatorInsets.bottom = inset
+        guard !holdsListThroughLayout else { return }
+        list.setBottomInset(composerInset)
     }
 
-    /// A chat shorter than the screen sits just above the composer, as in Messages, rather than under the title.
-    private func updateTopInsetForShortContent() {
-        guard !defersShortContentInset, !holdsListThroughLayout else { return }
-        let current = collectionView.contentInset.top
-        let barsTop = collectionView.adjustedContentInset.top - current
-        let available = collectionView.bounds.height - barsTop - collectionView.adjustedContentInset.bottom
-        let inset = max(0, available - collectionView.contentSize.height)
-        guard abs(current - inset) > 0.5 else { return }
-        collectionView.contentInset.top = inset
-        if inset > 0 || isPinnedToBottom {
-            collectionView.contentOffset.y = bottomOffset
+    /// What keeps its place when rows change: the divider while the chat opens at it, the bottom while the list
+    /// follows it, else what is on screen (its lowest row when rows above grow in an animation, so they grow upward).
+    private func anchor(growingUp: Bool = false) -> ChatListView.Anchor {
+        if isAnchoredToDivider, list.contains(Self.dividerRow) {
+            return dividerAnchor
         }
+        if isPinnedToBottom, !hasLater {
+            return .bottom
+        }
+        return .visible(growingUp ? .bottom : .top)
     }
 
-    /// Keeps a pinned list at the bottom, or an opening room at its divider, through bounds, inset and cell-size changes.
-    private func reanchorIfPinned() {
-        guard hasScrolledInitially, !holdsListThroughLayout, !collectionView.isDragging, !collectionView.isDecelerating else { return }
-        if isAnchoredToDivider {
-            scrollToDivider()
-            return
-        }
-        guard isPinnedToBottom, !hasLater else { return }
-        collectionView.layoutIfNeeded()
-        if abs(collectionView.contentOffset.y - bottomOffset) > 0.5 {
-            scrollToBottom(animated: false)
+    /// The divider at the top, under the pinned date.
+    private var dividerAnchor: ChatListView.Anchor {
+        .item(Self.dividerRow, .top(inset: floatingDateHeader.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).height))
+    }
+
+    /// Shows rows again whose content changed (reactions, quotes, edits). Animated, they grow or shrink in place and
+    /// the list moves with them: at the bottom it stays there, so growth pushes messages up rather than under the
+    /// composer.
+    private func reconfigure(_ rows: Set<String>, animated: Bool = false) {
+        guard !rows.isEmpty else { return }
+        let animated = animated && hasScrolledInitially
+        list.reconfigure(rows, anchor: anchor(growingUp: animated), animated: animated)
+        settleAtBottomIfReached()
+        updateJumpToLatestButton()
+    }
+
+    /// The rows of the messages a test picks.
+    private func messageRows(where test: (_ id: String, _ message: ChatMessage) -> Bool) -> Set<String> {
+        Set(orderedMessages.filter { test($0.id, $0) }.map { rowId(for: $0.id) })
+    }
+
+    private func rowId(for messageId: String) -> String {
+        "m:" + itemKey(for: messageId)
+    }
+
+    /// The message a row shows; `nil` for a row that isn't a message.
+    private func messageId(ofRow row: String) -> String? {
+        row.hasPrefix("m:") ? messageId(forKey: String(row.dropFirst(2))) : nil
+    }
+
+    private func cell(for messageId: String) -> ChatMessageCell? {
+        list.view(for: rowId(for: messageId)) as? ChatMessageCell
+    }
+
+    /// A list held at the divider that has everything on screen follows the bottom instead.
+    private func settleAtBottomIfReached() {
+        if isAnchoredToDivider, (list.distanceFromBottom ?? .infinity) < 1 {
+            isAnchoredToDivider = false
+            isPinnedToBottom = true
         }
     }
 
@@ -861,7 +785,9 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
         viewModel.$composerMenu.removeDuplicates().sink { [weak self] menu in self?.updateComposerMenu(menu) }.store(in: &cancellables)
         viewModel.$scrollToLatestRequest.dropFirst().sink { [weak self] _ in
             self?.followedLatestAt = Date()
+            self?.scrollsToLatestAfterReplacement = true
             DispatchQueue.main.async {
+                self?.scrollsToLatestAfterReplacement = false
                 self?.isAnchoredToDivider = false
                 self?.isPinnedToBottom = true
                 self?.scrollToBottom(animated: true)
@@ -928,88 +854,88 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
 
     /// Takes the published values rather than reading the view model, which still holds the old ones while it publishes.
     private func applySnapshot(messages: [ChatMessage], hasEarlier _: Bool, hasLater: Bool, firstUnreadId: String?) {
-        if hasScrolledInitially {
-            // A send clears the reply, edit or attachments just before its message arrives, so the composer is about
-            // to shrink. Lay it out first, holding the list still, so following the bottom below aims at the
-            // composer's new top in one move, rather than at its old one and then snapping down a frame later.
-            // A smaller inset also clamps the offset. At the bottom, following it below brings it back in range.
-            let offset = collectionView.contentOffset
-            holdsListThroughLayout = true
-            view.layoutIfNeeded()
-            holdsListThroughLayout = false
-            if isPinnedToBottom, !hasLater, collectionView.contentOffset != offset {
-                collectionView.contentOffset = offset
-            }
-        }
-        let previousItems = dataSource.snapshot().itemIdentifiers
-        let previousIds = previousItems.filter { if case .message = $0 { true } else { false } }
-        let wasEmpty = previousIds.isEmpty
-        let previousFirst = previousIds.first
-        let previousLast = previousIds.last
+        let previousRows = list.ids
+        let previousMessageRows = previousRows.filter { $0.hasPrefix("m:") }
+        let previousSet = Set(previousMessageRows)
+        let wasEmpty = previousMessageRows.isEmpty
+        let previousNewest = orderedMessages.last?.timestamp
 
         messagesById = Dictionary(messages.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
         orderedMessages = messages
         indexById = Dictionary(messages.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { _, latest in latest })
-        var snapshot = NSDiffableDataSourceSnapshot<Section, Item>()
         messageIdByKey = Dictionary(messages.map { (itemKey(for: $0.id), $0.id) }, uniquingKeysWith: { _, latest in latest })
-        let items = messages.map { Item.message(itemKey(for: $0.id)) }
-        let previousDividerItem = previousItems.firstIndex(of: .unreadDivider).flatMap { $0 + 1 < previousItems.count ? previousItems[$0 + 1] : nil }
+        let items = messages.map { rowId(for: $0.id) }
+        let itemSet = Set(items)
+        let previousDividerItem = previousRows.firstIndex(of: Self.dividerRow).flatMap { $0 + 1 < previousRows.count ? previousRows[$0 + 1] : nil }
         // The view model moves the divider just before the messages that move it, so for that one update it can name a
         // message not shown yet: it stays where it was rather than going and coming back.
-        let dividerItem: Item? = if let key = firstUnreadId.map(itemKey(for:)), messageIdByKey[key] != nil {
-            .message(key)
-        } else if firstUnreadId != nil, let previousDividerItem, items.contains(previousDividerItem) {
+        let dividerItem: String? = if let row = firstUnreadId.map(rowId(for:)), itemSet.contains(row) {
+            row
+        } else if firstUnreadId != nil, let previousDividerItem, itemSet.contains(previousDividerItem) {
             previousDividerItem
         } else {
             nil
         }
-        var rows: [Item] = []
+        var rows: [String] = []
+        days = [:]
+        dayRowByRow = [:]
         for (day, dayMessages) in Self.days(of: messages) {
-            var dayRows = dayMessages.map { Item.message(itemKey(for: $0.id)) }
-            if let dividerItem, let index = dayRows.firstIndex(of: dividerItem) {
-                dayRows.insert(.unreadDivider, at: index)
+            let dayRow = "day:\(Int(day.timeIntervalSince1970))"
+            days[dayRow] = day
+            rows.append(dayRow)
+            for message in dayMessages {
+                let row = rowId(for: message.id)
+                if row == dividerItem {
+                    rows.append(Self.dividerRow)
+                    dayRowByRow[Self.dividerRow] = dayRow
+                }
+                rows.append(row)
+                dayRowByRow[row] = dayRow
             }
-            snapshot.appendSections([.day(day)])
-            snapshot.appendItems(dayRows, toSection: .day(day))
-            rows += dayRows
         }
         if showsTypingRow {
-            if snapshot.sectionIdentifiers.isEmpty {
-                snapshot.appendSections([.day(Calendar.current.startOfDay(for: Date()))])
-            }
-            snapshot.appendItems([.typing], toSection: snapshot.sectionIdentifiers.last)
-            rows.append(.typing)
+            rows.append(Self.typingRow)
         }
 
         // Edits, tombstones and finished uploads keep their id, and a new message can end the previous one's
         // group, so re-render items whose message or group position changed. A reply also re-renders when its
         // quote does, such as when an older page brings in the message it quotes.
-        var changed: [Item] = []
+        var changed: Set<String> = []
         for (index, message) in messages.enumerated() {
             let layout = bubbleLayout(at: index)
             let reply = message.replyToId.map(replyQuote(for:))
             let key = itemKey(for: message.id)
             if let rendered = renderedMessages[key], rendered.message != message || rendered.layout != layout || rendered.reply != reply {
-                changed.append(.message(key))
+                changed.insert("m:" + key)
             }
             renderedMessages[key] = (message, layout, reply)
         }
-        snapshot.reconfigureItems(changed)
 
-        let newFirst = items.first
-        let prepended = !wasEmpty && newFirst != previousFirst && previousLast == items.last
-        let distanceFromBottom = collectionView.contentSize.height - collectionView.contentOffset.y
+        let prepended = !wasEmpty && items.first != previousMessageRows.first && previousMessageRows.last == items.last
         let wasAtBottom = isPinnedToBottom
         // The divider can appear after the cached messages first render, once history shows newer unread, and move up
         // to unread messages a fetch brings before it.
-        let dividerAppeared = rows.contains(.unreadDivider) && !previousItems.contains(.unreadDivider)
+        let dividerAppeared = rows.contains(Self.dividerRow) && !previousRows.contains(Self.dividerRow)
             || dividerItem != nil && previousDividerItem != nil && dividerItem != previousDividerItem
         // Messages after the last one shown slide in; anything else (a fetch filling in before the newest) is placed.
-        let appendedOnly = items.count > previousIds.count && Array(items.prefix(previousIds.count)) == previousIds
+        let arrivedAtEnd = items.firstIndex { !previousSet.contains($0) }.map { first in
+            items[first...].allSatisfy { !previousSet.contains($0) }
+        } ?? true
+
+        // Every message replaced, such as by the window around a message far back: the jump that asked for it
+        // follows within the turn and says where the list goes, so the list moves once, there.
+        if hasScrolledInitially, !wasEmpty, !items.isEmpty, previousSet.isDisjoint(with: itemSet) {
+            let waiting = pendingReplacement?.changed ?? []
+            pendingReplacement = (rows, changed.union(waiting), previousNewest)
+            DispatchQueue.main.async { [weak self] in self?.applyPendingReplacement() }
+            return
+        }
+        pendingReplacement = nil
+
         // The newest message the composer just sent, flying from the send button when the list follows the bottom.
         var flight: (key: String, origin: CGRect)?
         if let origin = sendFlightOrigin,
-           let sent = messages.last(where: { $0.isOwn && $0.isSending && !previousItems.contains(.message(itemKey(for: $0.id))) })
+           let sent = messages.last(where: { $0.isOwn && $0.isSending && !previousSet.contains(rowId(for: $0.id)) })
         {
             sendFlightOrigin = nil
             if wasAtBottom, !hasLater, hasScrolledInitially, pendingJumpTarget == nil, !isAnchoredToDivider, !dividerAppeared {
@@ -1020,67 +946,80 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
             }
         }
 
-        // A message that changes size, such as a link drawn as the post it points at once that loads, would move
-        // everything below it; off the bottom, the message at the top of the screen stays where it is instead.
-        let anchor = changed.isEmpty || !hasScrolledInitially ? nil : topVisibleAnchor()
+        // A send clears the reply, edit or attachments just before its message arrives, so the composer is about
+        // to shrink. It is laid out first, with the list held still, and the list takes its new height in the same
+        // pass as the message: the rows move once, to the composer's new top.
+        var bottomInset: CGFloat?
+        if hasScrolledInitially {
+            holdsListThroughLayout = true
+            view.layoutIfNeeded()
+            holdsListThroughLayout = false
+            bottomInset = composerInset
+        }
 
-        dataSource.apply(snapshot, animatingDifferences: false)
-
+        let anchor: ChatListView.Anchor
+        var animated = false
         if pendingJumpTarget != nil {
             // A jump scrolls to its target once applied; don't also follow the bottom.
-            hasScrolledInitially = true
-        } else if !hasScrolledInitially, !items.isEmpty {
-            performInitialScrollIfNeeded()
-        } else if isAnchoredToDivider {
-            // Before `prepended`: earlier history inserted above starts at estimated heights, so keeping the distance
-            // from the bottom moved the divider down and back once they were measured.
-            scrollToDivider()
-        } else if prepended {
-            // Keep the visible messages in place when earlier history is inserted above them.
-            collectionView.layoutIfNeeded()
-            collectionView.contentOffset.y = collectionView.contentSize.height - distanceFromBottom
+            anchor = .visible(.top)
+        } else if !hasScrolledInitially {
+            // Opens at the "New Messages" divider when there is one, like Telegram, otherwise at the newest message.
+            let opensAtDivider = rows.contains(Self.dividerRow)
+            anchor = opensAtDivider ? dividerAnchor : .bottom
+            if !items.isEmpty {
+                isPinnedToBottom = !opensAtDivider
+                isAnchoredToDivider = opensAtDivider
+            }
+        } else if isAnchoredToDivider, rows.contains(Self.dividerRow) {
+            // History, reactions and quotes that arrive while the chat opens change heights above the divider.
+            anchor = dividerAnchor
         } else if dividerAppeared, !userHasScrolled {
             // Move to it in the same pass. Following the bottom first would animate past the new messages.
             isPinnedToBottom = false
             isAnchoredToDivider = true
-            scrollToDivider()
+            anchor = dividerAnchor
         } else if wasAtBottom, !hasLater {
-            // At the bottom, new messages and cells that grew push the list up rather than under the input. A sent
-            // message replacing its "sending" copy adds nothing: its new cell starts at an estimated height, so the
-            // list settles at the bottom before it draws, rather than jumping and sliding back.
-            scrollToBottom(animated: appendedOnly)
-        } else if let anchor {
-            keepOnScreen(anchor)
+            // At the bottom, new messages and rows that grew push the list up rather than under the composer.
+            isAnchoredToDivider = false
+            anchor = .bottom
+            animated = arrivedAtEnd
+        } else {
+            // Elsewhere what is on screen stays where it is: earlier history goes in above it, and a message that
+            // changes size, such as a link drawn as the post it points at once that loads, moves nothing else.
+            isAnchoredToDivider = false
+            anchor = .visible(.top)
+            animated = arrivedAtEnd && !prepended
         }
+        list.apply(ids: rows, changed: changed, anchor: anchor, animated: animated && hasScrolledInitially, bottomInset: bottomInset)
+        performInitialScrollIfNeeded()
+        settleAtBottomIfReached()
         if let flight { flySentMessage(key: flight.key, from: flight.origin) }
+        updateFloatingDateHeader()
         DispatchQueue.main.async { [weak self] in self?.reportVisibleRead() }
     }
 
-    /// The topmost item whose top is on screen (else the topmost visible one), and how far below the top of the
-    /// scroll view it sits.
-    private func topVisibleAnchor() -> (item: Item, offset: CGFloat)? {
-        let visibleTop = collectionView.contentOffset.y + collectionView.adjustedContentInset.top
-        let visible = collectionView.indexPathsForVisibleItems.compactMap { indexPath -> (item: Item, minY: CGFloat)? in
-            guard let item = dataSource.itemIdentifier(for: indexPath),
-                  let frame = collectionView.layoutAttributesForItem(at: indexPath)?.frame
-            else { return nil }
-            return (item, frame.minY)
-        }.sorted { $0.minY < $1.minY }
-        guard let top = visible.first(where: { $0.minY >= visibleTop }) ?? visible.first else { return nil }
-        return (top.item, top.minY - collectionView.contentOffset.y)
-    }
-
-    private func keepOnScreen(_ anchor: (item: Item, offset: CGFloat)) {
-        collectionView.layoutIfNeeded()
-        guard let indexPath = dataSource.indexPath(for: anchor.item),
-              let frame = collectionView.layoutAttributesForItem(at: indexPath)?.frame
-        else { return }
-        let inset = collectionView.adjustedContentInset
-        let maxY = max(-inset.top, collectionView.contentSize.height - collectionView.bounds.height + inset.bottom)
-        let y = min(max(frame.minY - anchor.offset, -inset.top), maxY)
-        if abs(y - collectionView.contentOffset.y) > 0.5 {
-            collectionView.contentOffset.y = y
+    /// Shows the messages that replaced every one shown, moving a screen's height toward them as Telegram does for a
+    /// far jump: to the message a jump names, else to the newest.
+    private func applyPendingReplacement() {
+        guard let replacement = pendingReplacement else { return }
+        pendingReplacement = nil
+        let anchor: ChatListView.Anchor
+        var travel = ChatListView.Travel.fromBelow
+        if !scrollsToLatestAfterReplacement, let target = pendingJumpTarget, replacement.rows.contains(rowId(for: target)) {
+            isPinnedToBottom = false
+            anchor = .item(rowId(for: target), .center)
+            if let from = replacement.previousNewest, let to = messagesById[target]?.timestamp, to < from {
+                travel = .fromAbove
+            }
+        } else {
+            isPinnedToBottom = !hasLater
+            anchor = .bottom
         }
+        isAnchoredToDivider = false
+        list.apply(ids: replacement.rows, changed: replacement.changed, anchor: anchor, animated: true, travel: travel)
+        updateJumpToLatestButton()
+        updateFloatingDateHeader()
+        DispatchQueue.main.async { [weak self] in self?.reportVisibleRead() }
     }
 
     /// Messages split by the day they were sent, in order. A message without a time joins the one before it, and one
@@ -1129,29 +1068,19 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
     /// Mentions show names, so messages and quotes with any `@` render again when the known names change.
     private func reconfigureMentions() {
         attributedCache.removeAll()
-        var snapshot = dataSource.snapshot()
-        let changed = snapshot.itemIdentifiers.filter { item in
-            guard case let .message(key) = item, let message = messagesById[messageId(forKey: key)] else { return false }
+        reconfigure(messageRows { _, message in
             let quoted = message.replyToId.flatMap { viewModel.message(withId: $0)?.text } ?? ""
             return (message.text ?? "").contains("@") || quoted.contains("@")
-        }
-        guard !changed.isEmpty else { return }
-        snapshot.reconfigureItems(changed)
-        applyKeepingBottom(snapshot)
+        })
     }
 
     /// Messages whose text or reactions may hold custom emoji render again when the catalog changes or images
     /// load. Cached text holds the attachments, so it goes too.
     private func reconfigureCustomEmojis() {
         attributedCache.removeAll()
-        var snapshot = dataSource.snapshot()
-        let changed = snapshot.itemIdentifiers.filter { item in
-            guard case let .message(key) = item, case let id = messageId(forKey: key), let message = messagesById[id] else { return false }
-            return !message.customEmojis.isEmpty || (message.text ?? "").contains(":") || (reactionTotals[id] ?? []).contains { $0.emoji.hasPrefix(":") }
-        }
-        guard !changed.isEmpty else { return }
-        snapshot.reconfigureItems(changed)
-        applyKeepingBottom(snapshot)
+        reconfigure(messageRows { id, message in
+            !message.customEmojis.isEmpty || (message.text ?? "").contains(":") || (reactionTotals[id] ?? []).contains { $0.emoji.hasPrefix(":") }
+        })
     }
 
     private func customEmojiImagesDidLoad() {
@@ -1165,40 +1094,34 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
 
     /// Re-renders replies whose quote changed, such as when a quoted message outside the loaded ones arrives.
     private func reconfigureReplies() {
-        var snapshot = dataSource.snapshot()
-        let replies = snapshot.itemIdentifiers.filter { item in
-            guard case let .message(key) = item, let target = messagesById[messageId(forKey: key)]?.replyToId,
-                  var rendered = renderedMessages[key] else { return false }
+        reconfigure(messageRows { id, message in
+            let key = itemKey(for: id)
+            guard let target = message.replyToId, var rendered = renderedMessages[key] else { return false }
             let reply = replyQuote(for: target)
             guard rendered.reply != reply else { return false }
             rendered.reply = reply
             renderedMessages[key] = rendered
             return true
-        }
-        guard !replies.isEmpty else { return }
-        snapshot.reconfigureItems(replies)
-        applyKeepingBottom(snapshot)
+        })
     }
 
     private func performPendingJump() {
         guard let target = pendingJumpTarget else { return }
         pendingJumpTarget = nil
         viewModel.clearJumpTarget()
-        guard let message = viewModel.message(withId: target), let indexPath = dataSource.indexPath(for: .message(itemKey(for: message.id))) else { return }
+        guard let message = viewModel.message(withId: target), case let row = rowId(for: message.id), list.contains(row) else { return }
         isPinnedToBottom = false
         isAnchoredToDivider = false
-        collectionView.layoutIfNeeded()
         isAnimatingJump = true
-        // A message taller than the space between the bars (an album with the keyboard up) shows from its top, so
+        // Centred between the bars; a message taller than that (an album with the keyboard up) shows from its top, so
         // its name and start are on screen rather than its middle, with the caption under the composer.
-        let visibleHeight = collectionView.bounds.height - collectionView.adjustedContentInset.top - collectionView.adjustedContentInset.bottom
-        let isTall = (collectionView.layoutAttributesForItem(at: indexPath)?.frame.height ?? 0) > visibleHeight
-        collectionView.scrollToItem(at: indexPath, at: isTall ? .top : .centeredVertically, animated: true)
+        list.scroll(to: .item(row, .center), animated: true)
+        updateJumpToLatestButton()
+        updateFloatingDateHeader()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            (self?.collectionView.cellForItem(at: indexPath) as? ChatMessageCell)?.flash()
+            (self?.list.view(for: row) as? ChatMessageCell)?.flash()
         }
-        // In case the scroll was too short to animate, so `scrollViewDidEndScrollingAnimation` doesn't come.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in self?.jumpDidEnd() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + ChatListSpring.duration) { [weak self] in self?.jumpDidEnd() }
     }
 
     /// Floating button that returns to the newest message, shown when scrolled up or viewing an older window.
@@ -1421,154 +1344,17 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
         return marked
     }
 
-    /// Opens at the "New Messages" divider when there is one, like Telegram, otherwise at the newest message.
-    /// Waits for real bounds: cached messages are applied before the view is first laid out.
+    /// From here changes animate and follow the list's position; until the list has its size and something to show,
+    /// each change only says where the chat opens.
     private func performInitialScrollIfNeeded() {
-        guard !hasScrolledInitially, collectionView.bounds.height > 0,
-              !dataSource.snapshot().itemIdentifiers.isEmpty
-        else { return }
+        guard !hasScrolledInitially, list.bounds.height > 0, !list.ids.isEmpty else { return }
         hasScrolledInitially = true
-        // The first layout runs inside the navigation push's animation; without this the cells slide in from
-        // their zero frames alongside it.
-        UIView.performWithoutAnimation {
-            collectionView.layoutIfNeeded()
-            isPinnedToBottom = dataSource.indexPath(for: .unreadDivider) == nil
-            if dataSource.indexPath(for: .unreadDivider) != nil {
-                isAnchoredToDivider = true
-                scrollToDivider()
-            } else {
-                scrollToBottom(animated: false)
-            }
-            collectionView.layoutIfNeeded()
-        }
     }
 
-    /// Puts the divider at the top, under its day's pinned date. Two passes: the first lays out the cells around it,
-    /// the second lands on it exactly. When everything fits on screen the divider is also the bottom, so the list
-    /// follows the bottom instead.
-    private func scrollToDivider() {
-        guard let divider = dataSource.indexPath(for: .unreadDivider) else {
-            isAnchoredToDivider = false
-            return
-        }
-        isRepositioning = true
-        defer {
-            isRepositioning = false
-            updateJumpToLatestButton()
-        }
-        for _ in 0 ..< 2 {
-            collectionView.layoutIfNeeded()
-            guard let frame = collectionView.layoutAttributesForItem(at: divider)?.frame else { break }
-            let header = collectionView.layoutAttributesForSupplementaryElement(
-                ofKind: UICollectionView.elementKindSectionHeader,
-                at: IndexPath(item: 0, section: divider.section),
-            )?.frame.height ?? 0
-            let top = -collectionView.adjustedContentInset.top
-            let target = max(top, min(frame.minY - header + top, bottomOffset))
-            guard abs(collectionView.contentOffset.y - target) > 0.5 else { break }
-            collectionView.setContentOffset(CGPoint(x: 0, y: target), animated: false)
-        }
-        collectionView.layoutIfNeeded()
-        if collectionView.contentOffset.y >= bottomOffset - 1 {
-            isAnchoredToDivider = false
-            isPinnedToBottom = true
-        }
-    }
-
-    /// Scrolls to the real bottom after layout, so self-sized cells never end up under the composer.
     private func scrollToBottom(animated: Bool) {
-        if animated {
-            // Animate one move to the measured bottom, then settle quietly if the new cells' real
-            // heights differ from their estimates.
-            collectionView.layoutIfNeeded()
-            let target = bottomOffset
-            guard abs(collectionView.contentOffset.y - target) > 0.5 else { return }
-            UIView.animate(withDuration: 0.3, delay: 0, options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState]) {
-                self.collectionView.contentOffset.y = target
-            } completion: { _ in
-                // The list may have stopped following the bottom meanwhile, such as for a new divider.
-                if !self.collectionView.isDragging, self.isPinnedToBottom, !self.isAnchoredToDivider {
-                    self.scrollToBottom(animated: false)
-                }
-            }
-            return
-        }
-        // Self-sizing cells start at estimated heights; each pass lays out the cells it lands on and
-        // corrects `contentSize`, so repeat until the bottom stops moving.
-        isRepositioning = true
-        defer {
-            isRepositioning = false
-            updateJumpToLatestButton()
-        }
-        for _ in 0 ..< 4 {
-            collectionView.layoutIfNeeded()
-            let offset = bottomOffset
-            guard abs(collectionView.contentOffset.y - offset) > 0.5 else { break }
-            collectionView.setContentOffset(CGPoint(x: 0, y: offset), animated: false)
-        }
-    }
-
-    private var bottomOffset: CGFloat {
-        let insets = collectionView.adjustedContentInset
-        return max(-insets.top, collectionView.contentSize.height - collectionView.bounds.height + insets.bottom)
-    }
-
-    /// Applies a change that can grow cells (reactions, quotes, edits) while keeping the view anchored to the
-    /// bottom when it was there, so the growth pushes content up instead of under the input.
-    private func applyKeepingBottom(_ snapshot: NSDiffableDataSourceSnapshot<Section, Item>, animated: Bool = false) {
-        let wasAtBottom = isPinnedToBottom && hasScrolledInitially && !hasLater
-        if animated, !isAnchoredToDivider {
-            // Grow the cells and follow the bottom in one animation, so the list moves up with the growth. Away
-            // from the bottom, the lowest visible message stays put, so growth above it also moves content up.
-            collectionView.layoutIfNeeded()
-            let anchor = wasAtBottom ? nil : lowestVisibleItem()
-            let framesBefore = collectionView.visibleCells.map { ($0, $0.frame) }
-            UIView.animate(withDuration: 0.3, delay: 0, options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState]) {
-                // `apply` lays out without animation: cells below a grown one would jump down, and a short chat's
-                // top inset would jump the list up. Both follow in this animation instead.
-                self.defersShortContentInset = true
-                self.dataSource.apply(snapshot, animatingDifferences: false)
-                self.defersShortContentInset = false
-                let moved = framesBefore.filter { $0.0.frame != $0.1 }.map { ($0.0, $0.0.frame) }
-                UIView.performWithoutAnimation {
-                    for (cell, frame) in framesBefore where cell.frame != frame {
-                        cell.frame = frame
-                    }
-                }
-                for (cell, frame) in moved {
-                    cell.frame = frame
-                }
-                self.collectionView.layoutIfNeeded()
-                self.updateTopInsetForShortContent()
-                if wasAtBottom {
-                    self.collectionView.contentOffset.y = self.bottomOffset
-                } else if let anchor, let indexPath = self.dataSource.indexPath(for: anchor.item),
-                          let frame = self.collectionView.layoutAttributesForItem(at: indexPath)?.frame
-                {
-                    let target = frame.maxY - anchor.screenMaxY
-                    self.collectionView.contentOffset.y = min(max(target, -self.collectionView.adjustedContentInset.top), self.bottomOffset)
-                }
-            }
-            return
-        }
-        dataSource.apply(snapshot, animatingDifferences: false)
-        if isAnchoredToDivider, hasScrolledInitially {
-            scrollToDivider()
-        } else if wasAtBottom {
-            scrollToBottom(animated: true)
-        }
-    }
-
-    /// The last item showing above the composer, with its bottom edge's distance from the top of the content offset.
-    private func lowestVisibleItem() -> (item: Item, screenMaxY: CGFloat)? {
-        let visibleBottom = collectionView.contentOffset.y + collectionView.bounds.height - collectionView.adjustedContentInset.bottom
-        let indexPath = collectionView.indexPathsForVisibleItems
-            .filter { (collectionView.layoutAttributesForItem(at: $0)?.frame.minY ?? .infinity) < visibleBottom }
-            .max()
-        guard let indexPath, let item = dataSource.itemIdentifier(for: indexPath),
-              let frame = collectionView.layoutAttributesForItem(at: indexPath)?.frame
-        else { return nil }
-        return (item, frame.maxY - collectionView.contentOffset.y)
+        list.scroll(to: .bottom, animated: animated)
+        updateJumpToLatestButton()
+        updateFloatingDateHeader()
     }
 
     private func send() {
@@ -1596,11 +1382,9 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
     /// Grows a copy of the sent bubble out of the send button's circle and moves it to where the bubble settles, above
     /// the composer: the list's own insert would slide it up from behind the composer's glass.
     private func flySentMessage(key: String, from origin: CGRect) {
-        guard let indexPath = dataSource.indexPath(for: .message(key)),
-              let cell = collectionView.cellForItem(at: indexPath) as? ChatMessageCell
-        else { return finishSendFlight() }
+        guard let cell = list.view(for: "m:" + key) as? ChatMessageCell else { return finishSendFlight() }
         let bubble = cell.bubbleView
-        // `scrollToBottom` has set the final offset, so this is where the bubble ends up.
+        // The list has written the row's final position, so this is where the bubble ends up.
         let target = bubble.convert(bubble.bounds, to: view)
         guard target.width > 0, target.height > 0, view.bounds.intersects(target) else { return finishSendFlight() }
         // The bubble is hidden while its copy flies; render it shown.
@@ -1643,9 +1427,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
     private func finishSendFlight() {
         if let key = flyingKey {
             flyingKey = nil
-            if let indexPath = dataSource.indexPath(for: .message(key)),
-               let cell = collectionView.cellForItem(at: indexPath) as? ChatMessageCell, key != focusedMessageId
-            {
+            if let cell = list.view(for: "m:" + key) as? ChatMessageCell, key != focusedMessageId {
                 cell.bubbleView.alpha = 1
             }
         }
@@ -2214,34 +1996,6 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
         performDrop(session)
     }
 
-    // The message list takes drops over the messages, so it hands them to the same handling as the chat's.
-
-    func collectionView(_: UICollectionView, canHandle session: UIDropSession) -> Bool {
-        canDrop(session)
-    }
-
-    func collectionView(_: UICollectionView, dropSessionDidEnter session: UIDropSession) {
-        setDropHighlighted(dropsImage(session))
-    }
-
-    func collectionView(_: UICollectionView, dropSessionDidUpdate _: UIDropSession, withDestinationIndexPath _: IndexPath?)
-        -> UICollectionViewDropProposal
-    {
-        UICollectionViewDropProposal(operation: .copy, intent: .unspecified)
-    }
-
-    func collectionView(_: UICollectionView, dropSessionDidExit _: UIDropSession) {
-        setDropHighlighted(false)
-    }
-
-    func collectionView(_: UICollectionView, dropSessionDidEnd _: UIDropSession) {
-        setDropHighlighted(false)
-    }
-
-    func collectionView(_: UICollectionView, performDropWith coordinator: UICollectionViewDropCoordinator) {
-        performDrop(coordinator.session)
-    }
-
     private func canDrop(_ session: UIDropSession) -> Bool {
         dropsImage(session) || (textView.isEditable && session.canLoadObjects(ofClass: String.self))
     }
@@ -2327,27 +2081,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
         updateMentionSuggestions()
     }
 
-    // MARK: - UICollectionViewDelegate
-
-    func scrollViewWillBeginDragging(_: UIScrollView) {
-        userHasScrolled = true
-        isAnchoredToDivider = false
-        viewModel.holdSummaryWhileScrolling(true)
-    }
-
-    func scrollViewDidEndDragging(_: UIScrollView, willDecelerate decelerate: Bool) {
-        if !decelerate {
-            viewModel.holdSummaryWhileScrolling(false)
-        }
-    }
-
-    func scrollViewDidEndDecelerating(_: UIScrollView) {
-        viewModel.holdSummaryWhileScrolling(false)
-    }
-
-    func scrollViewDidEndScrollingAnimation(_: UIScrollView) {
-        jumpDidEnd()
-    }
+    // MARK: - Scrolling
 
     private func jumpDidEnd() {
         guard isAnimatingJump else { return }
@@ -2355,24 +2089,31 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
         reportVisibleRead()
     }
 
-    func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        // Only the user's own scrolling changes whether the list follows new messages.
-        if scrollView.isDragging || scrollView.isDecelerating {
-            isPinnedToBottom = isNearBottom
+    /// The day at the top of the screen, pinned there over its messages while its own row is scrolled away, and
+    /// pushed up by the next day's row as that arrives, as in Telegram.
+    private func updateFloatingDateHeader() {
+        let rows = list.loadedRows
+        let top = list.visibleTop
+        guard let first = rows.first(where: { $0.frame.maxY > top + 0.5 }), let dayRow = days[first.id] != nil ? first.id : dayRowByRow[first.id], let day = days[dayRow] else {
+            floatingDateHeader.isHidden = true
+            return
         }
-        if !isRepositioning {
-            updateJumpToLatestButton()
+        floatingDateHeader.configure(day: day)
+        let height = floatingDateHeader.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).height
+        var y = top
+        if let next = rows.first(where: { $0.id != dayRow && days[$0.id] != nil && $0.frame.minY > top - 0.5 }), next.frame.minY < top + height {
+            y = next.frame.minY - height
         }
-        loadMoreIfNeeded(scrollView)
-        reportVisibleRead()
-        showDateHeaders()
+        // In its own place, above its day's first message, the row itself is what shows.
+        let ownRowIsShowing = first.id == dayRow && first.frame.minY >= top - 0.5
+        floatingDateHeader.isHidden = ownRowIsShowing
+        floatingDateHeader.frame = CGRect(x: 0, y: y, width: view.bounds.width, height: height)
     }
 
-    /// Date headers show while the list moves; a moment after it stops, the one pinned over the messages fades out,
-    /// as in Telegram. A header in its own place, above its day's first message, stays.
+    /// The pinned date shows while the list moves and fades out a moment after it stops, as in Telegram.
     private func showDateHeaders() {
-        for case let header as ChatDateHeaderView in collectionView.visibleSupplementaryViews(ofKind: UICollectionView.elementKindSectionHeader) where header.alpha < 1 {
-            UIView.animate(withDuration: 0.15, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState]) { header.alpha = 1 }
+        if floatingDateHeader.alpha < 1 {
+            UIView.animate(withDuration: 0.3, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState]) { self.floatingDateHeader.alpha = 1 }
         }
         dateHeaderHideWork?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.hideFloatingDateHeaders() }
@@ -2381,35 +2122,24 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
     }
 
     private func hideFloatingDateHeaders() {
-        guard !collectionView.isTracking, !collectionView.isDecelerating else {
+        guard !list.scrollView.isTracking, !list.scrollView.isDecelerating else {
             showDateHeaders()
             return
         }
-        let kind = UICollectionView.elementKindSectionHeader
-        for indexPath in collectionView.indexPathsForVisibleSupplementaryElements(ofKind: kind) {
-            guard let header = collectionView.supplementaryView(forElementKind: kind, at: indexPath),
-                  collectionView.numberOfItems(inSection: indexPath.section) > 0,
-                  let first = collectionView.layoutAttributesForItem(at: IndexPath(item: 0, section: indexPath.section))
-            else { continue }
-            let isFloating = header.frame.minY > first.frame.minY - header.frame.height + 0.5
-            if isFloating {
-                UIView.animate(withDuration: 0.3, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState]) { header.alpha = 0 }
-            }
-        }
+        UIView.animate(withDuration: 0.4, delay: 0, options: [.allowUserInteraction, .beginFromCurrentState]) { self.floatingDateHeader.alpha = 0 }
     }
 
     /// Marks read up to the newest message fully on screen, only while the chat is visible and the app active (§4.6).
     /// Before the chat connects, the view model keeps it until it has.
     private func reportVisibleRead() {
         guard hasScrolledInitially, !isAnimatingJump, view.window != nil, UIApplication.shared.applicationState == .active else { return }
-        let visibleBottom = collectionView.contentOffset.y + collectionView.bounds.height - collectionView.adjustedContentInset.bottom
-        let visibleTop = collectionView.contentOffset.y + collectionView.adjustedContentInset.top
+        let visibleBottom = list.visibleBottom
+        let visibleTop = list.visibleTop
         var newest: Int?
         var shown: Set<String> = []
-        for indexPath in collectionView.indexPathsForVisibleItems {
-            guard case let .message(key) = dataSource.itemIdentifier(for: indexPath),
-                  let index = indexById[messageId(forKey: key)], !orderedMessages[index].isNotice,
-                  let frame = collectionView.layoutAttributesForItem(at: indexPath)?.frame
+        for (row, frame) in list.loadedRows {
+            guard frame.maxY > 0, frame.minY < list.bounds.height,
+                  let id = messageId(ofRow: row), let index = indexById[id], !orderedMessages[index].isNotice
             else { continue }
             // Reactions sit at the bottom of the bubble, so they show once its bottom is on screen and clear of
             // the header by about a chip's height; just under the header they're still hidden by its blur.
@@ -2428,38 +2158,34 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
     }
 
     /// Pages history automatically within about a screen of either end; there are no load buttons.
-    private func loadMoreIfNeeded(_ scrollView: UIScrollView) {
+    private func loadMoreIfNeeded() {
         guard hasScrolledInitially, pendingJumpTarget == nil, !isAnimatingJump else { return }
-        let prefetch = scrollView.bounds.height
-        let visibleTop = scrollView.contentOffset.y + scrollView.adjustedContentInset.top
-        let visibleBottom = scrollView.contentOffset.y + scrollView.bounds.height - scrollView.adjustedContentInset.bottom
-        if hasEarlier, visibleTop < prefetch, !viewModel.isLoadingEarlier {
+        let prefetch = list.bounds.height
+        if hasEarlier, let distance = list.distanceFromTop, distance < prefetch, !viewModel.isLoadingEarlier {
             Task { await viewModel.loadEarlier() }
         }
         // In an older window, nearing the bottom pages forward toward the newest messages.
-        if hasLater, visibleBottom > scrollView.contentSize.height - prefetch, !viewModel.isLoadingLater {
+        if hasLater, let distance = list.distanceFromBottom, distance < prefetch, !viewModel.isLoadingLater {
             Task { await viewModel.loadLater() }
         }
     }
 
-    func collectionView(_: UICollectionView, shouldSelectItemAt _: IndexPath) -> Bool {
-        false
-    }
+    // MARK: - Context menus
 
     /// The long-press lift and highlight follow the bubble's rounded shape, not the whole row.
-    func collectionView(_ collectionView: UICollectionView, contextMenuConfiguration _: UIContextMenuConfiguration, highlightPreviewForItemAt indexPath: IndexPath) -> UITargetedPreview? {
-        bubblePreview(at: indexPath, in: collectionView)
+    func contextMenuInteraction(_: UIContextMenuInteraction, configuration: UIContextMenuConfiguration, highlightPreviewForItemWithIdentifier _: any NSCopying) -> UITargetedPreview? {
+        bubblePreview(for: configuration)
     }
 
-    func collectionView(_ collectionView: UICollectionView, contextMenuConfiguration _: UIContextMenuConfiguration, dismissalPreviewForItemAt indexPath: IndexPath) -> UITargetedPreview? {
-        bubblePreview(at: indexPath, in: collectionView)
+    func contextMenuInteraction(_: UIContextMenuInteraction, configuration: UIContextMenuConfiguration, dismissalPreviewForItemWithIdentifier _: any NSCopying) -> UITargetedPreview? {
+        bubblePreview(for: configuration)
     }
 
-    func collectionView(_: UICollectionView, willDisplayContextMenu _: UIContextMenuConfiguration, animator _: UIContextMenuInteractionAnimating?) {
+    func contextMenuInteraction(_: UIContextMenuInteraction, willDisplayMenuFor _: UIContextMenuConfiguration, animator _: (any UIContextMenuInteractionAnimating)?) {
         isShowingContextMenu = true
     }
 
-    func collectionView(_: UICollectionView, willEndContextMenuInteraction _: UIContextMenuConfiguration, animator: UIContextMenuInteractionAnimating?) {
+    func contextMenuInteraction(_: UIContextMenuInteraction, willEndFor _: UIContextMenuConfiguration, animator: (any UIContextMenuInteractionAnimating)?) {
         let finish = { [weak self] in
             guard let self else { return }
             isShowingContextMenu = false
@@ -2471,13 +2197,8 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
         if let animator { animator.addCompletion(finish) } else { finish() }
     }
 
-    private func isOnReactions(at point: CGPoint, indexPath: IndexPath, in collectionView: UICollectionView) -> Bool {
-        guard let cell = collectionView.cellForItem(at: indexPath) as? ChatMessageCell else { return false }
-        return cell.isOnReactions(at: collectionView.convert(point, to: cell))
-    }
-
-    private func bubblePreview(at indexPath: IndexPath, in collectionView: UICollectionView) -> UITargetedPreview? {
-        guard let cell = collectionView.cellForItem(at: indexPath) as? ChatMessageCell else { return nil }
+    private func bubblePreview(for configuration: UIContextMenuConfiguration) -> UITargetedPreview? {
+        guard let row = configuration.identifier as? String, let cell = list.view(for: row) as? ChatMessageCell, cell.window != nil else { return nil }
         let bubble = cell.bubbleView
         let parameters = UIPreviewParameters()
         parameters.backgroundColor = .clear
@@ -2488,8 +2209,10 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
     /// A long press on a message lifts it (`liftMessage`); the context menu is left for presses beside bubbles,
     /// not on reaction chips, whose own menu lists who reacted. On a Mac, where the context menu is a right-click
     /// (which never reaches the long press), a right-click on a bubble lifts it the same way.
-    func collectionView(_ collectionView: UICollectionView, contextMenuConfigurationForItemsAt indexPaths: [IndexPath], point: CGPoint) -> UIContextMenuConfiguration? {
-        guard let indexPath = indexPaths.first, !isOnReactions(at: point, indexPath: indexPath, in: collectionView) else { return nil }
+    func contextMenuInteraction(_: UIContextMenuInteraction, configurationForMenuAtLocation point: CGPoint) -> UIContextMenuConfiguration? {
+        guard let row = list.id(at: point), let id = messageId(ofRow: row), let cell = list.view(for: row) as? ChatMessageCell,
+              !cell.isOnReactions(at: list.convert(point, to: cell))
+        else { return nil }
         if let target = focusTarget(at: point) {
             if ProcessInfo.processInfo.isiOSAppOnMac, presentedViewController == nil {
                 // Presented after the context menu interaction has declined, so it doesn't race the overlay.
@@ -2497,20 +2220,15 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
             }
             return nil
         }
-        guard
-            case let .message(key) = dataSource.itemIdentifier(for: indexPath),
-            let menu = messageMenu(for: messageId(forKey: key))
-        else { return nil }
-        return UIContextMenuConfiguration(actionProvider: { _ in menu.uiMenu })
+        guard let menu = messageMenu(for: id) else { return nil }
+        return UIContextMenuConfiguration(identifier: row as NSString, actionProvider: { _ in menu.uiMenu })
     }
 
     /// The message whose bubble is at a point in the list, when it has a menu to show.
     private func focusTarget(at point: CGPoint) -> (id: String, cell: ChatMessageCell)? {
-        guard let indexPath = collectionView.indexPathForItem(at: point),
-              case let .message(key) = dataSource.itemIdentifier(for: indexPath),
-              let cell = collectionView.cellForItem(at: indexPath) as? ChatMessageCell,
-              cell.isFocusTarget(at: collectionView.convert(point, to: cell)),
-              case let id = messageId(forKey: key),
+        guard let row = list.id(at: point), let id = messageId(ofRow: row),
+              let cell = list.view(for: row) as? ChatMessageCell,
+              cell.isFocusTarget(at: list.convert(point, to: cell)),
               messageMenu(for: id) != nil
         else { return nil }
         return (id, cell)
@@ -2542,7 +2260,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
 
     private func canLiftMessage(at gesture: UIGestureRecognizer) -> Bool {
         guard presentedViewController == nil else { return false }
-        return focusTarget(at: gesture.location(in: collectionView)) != nil
+        return focusTarget(at: gesture.location(in: list)) != nil
     }
 
     private var pressedCell: ChatMessageCell?
@@ -2553,12 +2271,12 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
     @objc private func pressMessage(_ gesture: UILongPressGestureRecognizer) {
         switch gesture.state {
         case .began:
-            pressStart = gesture.location(in: collectionView)
+            pressStart = gesture.location(in: list)
             pressedCell = focusTarget(at: pressStart)?.cell
             pressedCell?.setPressed(true)
         case .changed:
             // A press that has begun doesn't fail when the finger moves, so a drag lets go of the bubble here.
-            let location = gesture.location(in: collectionView)
+            let location = gesture.location(in: list)
             if hypot(location.x - pressStart.x, location.y - pressStart.y) > 10 {
                 gesture.isEnabled = false
                 gesture.isEnabled = true
@@ -2575,13 +2293,13 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
     }
 
     @objc private func liftMessage(_ gesture: UILongPressGestureRecognizer) {
-        guard gesture.state == .began, let target = focusTarget(at: gesture.location(in: collectionView)) else { return }
+        guard gesture.state == .began, let target = focusTarget(at: gesture.location(in: list)) else { return }
         lift(target)
     }
 
     /// Lifts a message into the focus overlay with its reactions and actions: a long press, or a right-click on a Mac.
     private func lift(_ target: (id: String, cell: ChatMessageCell)) {
-        guard presentedViewController == nil,
+        guard presentedViewController == nil, focusedMessageId == nil,
               let message = messagesById[target.id],
               let menu = messageMenu(for: target.id)
         else { return }
@@ -2595,9 +2313,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
             snapshot: snapshot,
             sourceFrame: sourceFrame,
             currentSourceFrame: { [weak self] in
-                guard let self, let indexPath = dataSource.indexPath(for: .message(itemKey(for: id))),
-                      let cell = collectionView.cellForItem(at: indexPath) as? ChatMessageCell
-                else { return nil }
+                guard let self, let cell = cell(for: id) else { return nil }
                 return bubbleFrameInWindow(cell.bubbleView)
             },
             isOwn: message.isOwn,
@@ -2611,14 +2327,57 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
             didClose: { [weak self] in
                 guard let self else { return }
                 focusedMessageId = nil
-                if let indexPath = dataSource.indexPath(for: .message(itemKey(for: id))),
-                   let cell = collectionView.cellForItem(at: indexPath) as? ChatMessageCell
-                {
-                    cell.bubbleView.alpha = 1
+                cell(for: id)?.bubbleView.alpha = 1
+                // Selecting the lifted text or searching reactions takes the keyboard from the composer.
+                if wasEditingBeforeFocus, !textView.isFirstResponder {
+                    textView.becomeFirstResponder()
                 }
+                releaseComposerAfterFocus()
             },
         )
-        present(focus, animated: false)
+        wasEditingBeforeFocus = textView.isFirstResponder
+        holdComposerForFocus()
+        focus.show(over: self, keyboardIsUp: composerHeld != nil)
+    }
+
+    /// A lifted message leaves the keyboard up, but selecting its text or searching its reactions takes the keyboard
+    /// from the composer, which gets it back when the overlay closes. Following that, the composer and the messages
+    /// dropped under the lifted bubble and came back up after it had settled, so the bubble landed where its message
+    /// no longer was. Instead the chat stays as the keyboard had it for as long as the overlay is up.
+    private func holdComposerForFocus() {
+        guard composerHeld == nil, view.window != nil else { return }
+        view.layoutIfNeeded()
+        let keyboardTop = view.keyboardLayoutGuide.layoutFrame.minY
+        guard keyboardTop < view.bounds.maxY - view.safeAreaInsets.bottom - 1 else { return }
+        let held = composer.bottomAnchor.constraint(equalTo: view.topAnchor, constant: composer.frame.maxY)
+        composerBottom.isActive = false
+        held.isActive = true
+        composerHeld = held
+    }
+
+    /// Puts the composer back on the keyboard once it has returned, or, when it isn't coming back, lets the chat down
+    /// to the bottom.
+    private func releaseComposerAfterFocus() {
+        guard let held = composerHeld, focusedMessageId == nil else { return }
+        guard textView.isFirstResponder, view.keyboardLayoutGuide.layoutFrame.minY > composer.frame.maxY + 9 else {
+            return putComposerBackOnKeyboard(releasing: held)
+        }
+        keyboardReturnObserver = NotificationCenter.default.addObserver(forName: UIResponder.keyboardDidShowNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.putComposerBackOnKeyboard(releasing: held) }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.putComposerBackOnKeyboard(releasing: held) }
+    }
+
+    private func putComposerBackOnKeyboard(releasing held: NSLayoutConstraint) {
+        guard composerHeld === held else { return }
+        keyboardReturnObserver.map(NotificationCenter.default.removeObserver)
+        keyboardReturnObserver = nil
+        composerHeld = nil
+        held.isActive = false
+        composerBottom.isActive = true
+        let animator = ChatListSpring.animator()
+        animator.addAnimations { self.view.layoutIfNeeded() }
+        animator.startAnimation()
     }
 
     /// The bubble's frame in the window without the press's shrink.
@@ -3118,7 +2877,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
         typingRowChange?.cancel()
         typingRowChange = nil
         typingAfterFlight = nil
-        let isShown = dataSource.snapshot().indexOfItem(.typing) != nil
+        let isShown = list.ids.last == Self.typingRow
         if flyingKey != nil, !names.isEmpty, !isShown {
             typingAfterFlight = names
             return
@@ -3145,16 +2904,19 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
     }
 
     private func applyTypingRow() {
-        var snapshot = dataSource.snapshot()
-        guard let lastDay = snapshot.sectionIdentifiers.last else { return }
-        let isShown = snapshot.indexOfItem(.typing) != nil
+        var rows = list.ids
+        let isShown = rows.last == Self.typingRow
         switch (isShown, showsTypingRow) {
-        case (false, true): snapshot.appendItems([.typing], toSection: lastDay)
-        case (true, false): snapshot.deleteItems([.typing])
-        case (true, true): snapshot.reconfigureItems([.typing])
+        case (false, true): rows.append(Self.typingRow)
+        case (true, false): rows.removeLast()
+        case (true, true):
+            reconfigure([Self.typingRow])
+            return
         case (false, false): return
         }
-        applyKeepingBottom(snapshot, animated: isShown != showsTypingRow)
+        guard !rows.isEmpty else { return }
+        list.apply(ids: rows, anchor: anchor(growingUp: true), animated: hasScrolledInitially)
+        updateJumpToLatestButton()
     }
 
     private func configureReplyPreview() {
@@ -3248,40 +3010,17 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
         present(alert, animated: true)
     }
 
-    /// Bubble widths are computed from the width messages were configured at, so a message configured before the
-    /// chat had its width (or before a rotation or resize) collapsed to its time; configure them again.
-    private func reconfigureForWidthIfNeeded() {
-        let width = collectionView.bounds.width
-        guard width > 0, let configuredWidth, configuredWidth != width else { return }
-        self.configuredWidth = width
-        var snapshot = dataSource.snapshot()
-        let items = snapshot.itemIdentifiers.filter { if case .message = $0 { true } else { false } }
-        guard !items.isEmpty else { return }
-        snapshot.reconfigureItems(items)
-        dataSource.apply(snapshot, animatingDifferences: false)
-    }
-
     /// Reconfigures messages whose reminder changed, and those with one, whose "Due in" moves on.
     private func reloadReminders() {
         guard let reminders = viewModel.reminders else { return }
         let old = reminderDates
         reminderDates = reminders.dueDates()
-        var snapshot = dataSource.snapshot()
-        let items = Set(old.keys).union(reminderDates.keys)
-            .map { Item.message(itemKey(for: $0)) }
-            .filter { snapshot.itemIdentifiers.contains($0) }
-        guard !items.isEmpty else { return }
-        snapshot.reconfigureItems(items)
-        dataSource.apply(snapshot, animatingDifferences: false)
+        reconfigure(Set(Set(old.keys).union(reminderDates.keys).map(rowId(for:)).filter(list.contains)))
     }
 
     private func revealSpoilers(of id: String) {
         guard revealedSpoilers.insert(id).inserted else { return }
-        var snapshot = dataSource.snapshot()
-        let item = Item.message(itemKey(for: id))
-        guard snapshot.itemIdentifiers.contains(item) else { return }
-        snapshot.reconfigureItems([item])
-        dataSource.apply(snapshot, animatingDifferences: false)
+        reconfigure([rowId(for: id)])
     }
 
     private func transcription(of previewId: String, in messageId: String) -> ChatVoiceView.Transcription? {
@@ -3332,81 +3071,10 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
         }
     }
 
-    /// Draws a voice message again as its transcript comes or goes. The list takes its final layout at once (at the
-    /// bottom it stays there; elsewhere the lowest message on screen keeps its place), then every message on screen
-    /// slides from where it was. The general path (`applyKeepingBottom`) animates cell frames, but a cell whose
-    /// content changed lays out at its new size straight away, so the bubble overlapped the message above on the
-    /// way in and dropped under the composer on the way out.
+    /// Draws a voice message again as its transcript comes or goes: the bubble grows or shrinks in place and the
+    /// messages around it move with it.
     private func reconfigureTranscript(of id: String) {
-        var snapshot = dataSource.snapshot()
-        let item = Item.message(itemKey(for: id))
-        guard snapshot.itemIdentifiers.contains(item) else { return }
-        snapshot.reconfigureItems([item])
-        guard hasScrolledInitially, !isAnchoredToDivider, view.window != nil else {
-            applyKeepingBottom(snapshot)
-            return
-        }
-        let wasAtBottom = isPinnedToBottom && !hasLater
-        collectionView.layoutIfNeeded()
-        let anchor = wasAtBottom ? nil : lowestVisibleItem()
-        var screenTops: [Item: CGFloat] = [:]
-        for indexPath in collectionView.indexPathsForVisibleItems {
-            if let visible = dataSource.itemIdentifier(for: indexPath), let frame = collectionView.layoutAttributesForItem(at: indexPath)?.frame {
-                screenTops[visible] = frame.minY - collectionView.contentOffset.y
-            }
-        }
-        let bubbleHeightBefore = dataSource.indexPath(for: item)
-            .flatMap { collectionView.cellForItem(at: $0) as? ChatMessageCell }?.bubbleView.bounds.height
-        UIView.performWithoutAnimation {
-            dataSource.apply(snapshot, animatingDifferences: false)
-            collectionView.layoutIfNeeded()
-            updateTopInsetForShortContent()
-            if wasAtBottom {
-                collectionView.contentOffset.y = bottomOffset
-            } else if let anchor, let indexPath = dataSource.indexPath(for: anchor.item),
-                      let frame = collectionView.layoutAttributesForItem(at: indexPath)?.frame
-            {
-                collectionView.contentOffset.y = min(max(frame.maxY - anchor.screenMaxY, -collectionView.adjustedContentInset.top), bottomOffset)
-            }
-            collectionView.layoutIfNeeded()
-        }
-        var sliding: [UICollectionViewCell] = []
-        for indexPath in collectionView.indexPathsForVisibleItems {
-            guard let visible = dataSource.itemIdentifier(for: indexPath), let before = screenTops[visible],
-                  let cell = collectionView.cellForItem(at: indexPath)
-            else { continue }
-            let offset = before - (cell.frame.minY - collectionView.contentOffset.y)
-            guard abs(offset) > 0.5 else { continue }
-            cell.transform = CGAffineTransform(translationX: 0, y: offset)
-            sliding.append(cell)
-        }
-        // A grown bubble is uncovered from its old height while it slides up, so its bottom stays where it was
-        // (on the composer, at the bottom) instead of its new text showing below it, behind the composer.
-        var reveal: (bubble: UIView, mask: UIView)?
-        if let bubbleHeightBefore, let indexPath = dataSource.indexPath(for: item),
-           let bubble = (collectionView.cellForItem(at: indexPath) as? ChatMessageCell)?.bubbleView,
-           bubble.bounds.height > bubbleHeightBefore + 0.5
-        {
-            let mask = UIView(frame: CGRect(x: 0, y: 0, width: bubble.bounds.width, height: bubbleHeightBefore))
-            mask.backgroundColor = .black
-            mask.layer.cornerRadius = bubble.layer.cornerRadius
-            mask.layer.cornerCurve = bubble.layer.cornerCurve
-            bubble.mask = mask
-            reveal = (bubble, mask)
-        }
-        guard !sliding.isEmpty || reveal != nil else { return }
-        UIView.animate(withDuration: 0.3, delay: 0, options: [.curveEaseOut, .allowUserInteraction, .beginFromCurrentState]) {
-            for cell in sliding {
-                cell.transform = .identity
-            }
-            if let reveal {
-                reveal.mask.frame = reveal.bubble.bounds
-            }
-        } completion: { _ in
-            if let reveal, reveal.bubble.mask === reveal.mask {
-                reveal.bubble.mask = nil
-            }
-        }
+        reconfigure([rowId(for: id)], animated: view.window != nil)
     }
 
     private func toggleEmbed(_ index: Int, of id: String) {
@@ -3415,19 +3083,12 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
         if isExpanding {
             expandedEmbeds.insert(key)
         }
-        var snapshot = dataSource.snapshot()
-        let item = Item.message(itemKey(for: id))
-        guard snapshot.itemIdentifiers.contains(item) else { return }
-        snapshot.reconfigureItems([item])
-        dataSource.apply(snapshot, animatingDifferences: true) { [weak self] in
-            // An opened message near the bottom grows under the composer; bring its end into view.
-            guard isExpanding, let self, let indexPath = dataSource.indexPath(for: item),
-                  let frame = collectionView.layoutAttributesForItem(at: indexPath)?.frame
-            else { return }
-            let visibleBottom = collectionView.contentOffset.y + collectionView.bounds.height - collectionView.adjustedContentInset.bottom
-            if frame.maxY > visibleBottom {
-                collectionView.scrollToItem(at: indexPath, at: .bottom, animated: true)
-            }
+        let row = rowId(for: id)
+        guard list.contains(row) else { return }
+        reconfigure([row], animated: true)
+        // An opened message near the bottom grows under the composer; bring its end into view.
+        if isExpanding, let frame = list.frame(of: row), frame.maxY > list.visibleBottom {
+            list.scroll(to: .item(row, .bottom), animated: true)
         }
     }
 
@@ -3530,12 +3191,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
         // Emitted in willSet, so the cells read the view model's new receipts a turn later.
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            var snapshot = dataSource.snapshot()
-            let present = Set(snapshot.itemIdentifiers)
-            let changed = changedIds.map { Item.message(self.itemKey(for: $0)) }.filter(present.contains)
-            guard !changed.isEmpty else { return }
-            snapshot.reconfigureItems(changed)
-            dataSource.apply(snapshot, animatingDifferences: false)
+            reconfigure(Set(changedIds.map(rowId(for:)).filter(list.contains)))
         }
     }
 
@@ -3547,12 +3203,7 @@ final class ChatViewController: UIViewController, UICollectionViewDelegate, UITe
         let changedIds = Set(totals.keys).union(reactionTotals.keys).filter { totals[$0] != reactionTotals[$0] }
         reactionTotals = totals
         guard !changedIds.isEmpty else { return }
-        var snapshot = dataSource.snapshot()
-        let present = Set(snapshot.itemIdentifiers)
-        let changed = changedIds.map { Item.message(itemKey(for: $0)) }.filter(present.contains)
-        guard !changed.isEmpty else { return }
-        snapshot.reconfigureItems(changed)
-        applyKeepingBottom(snapshot, animated: hasScrolledInitially)
+        reconfigure(Set(changedIds.map(rowId(for:)).filter(list.contains)), animated: true)
     }
 }
 
@@ -3620,6 +3271,127 @@ extension UIFont {
     func withWeight(_ weight: UIFont.Weight) -> UIFont {
         let descriptor = fontDescriptor.addingAttributes([.traits: [UIFontDescriptor.TraitKey.weight: weight]])
         return UIFont(descriptor: descriptor, size: 0)
+    }
+}
+
+extension ChatViewController: ChatListViewDelegate {
+    private func configure(_ cell: ChatMessageCell, for id: String) {
+        guard let message = messagesById[id], let index = indexById[id] else { return }
+        let layout = bubbleLayout(at: index)
+        let reply = message.replyToId.map(replyQuote(for:))
+        prefetchReactorAvatars(on: message)
+        // The flight is keyed by item, which stays the sending copy's id once the network confirms the message: a
+        // confirmation arriving mid-flight must keep the cell hidden under the flying bubble.
+        cell.bubbleView.alpha = id == focusedMessageId || itemKey(for: id) == flyingKey ? 0 : 1
+        let availableWidth = cell.bounds.width > 0 ? cell.bounds.width : view.bounds.width
+        cell.configure(
+            message: message,
+            layout: layout,
+            reply: reply,
+            avatarURL: layout.showsAvatar ? viewModel.avatarURL(for: message.sender) : nil,
+            body: attributedBody(for: message, isOwn: layout.isOwn),
+            embeds: message.isDeleted ? [] : message.embeds,
+            reactions: message.isDeleted ? [] : reactionTotals[id] ?? [],
+            actions: ChatMessageCell.Actions(
+                canReply: viewModel.canReply && !viewModel.isQuickLook && message.isUserMessage && !message.isDeleted,
+                reply: { [weak self] in self?.beginReply(to: id) },
+                toggleReaction: { [weak self] emoji in self?.toggleReaction(emoji, on: id) },
+                showReplyTarget: { [weak self] in
+                    // A quote whose original the server no longer keeps has nowhere to go.
+                    guard let self, let target = message.replyToId, !viewModel.isUnavailableReference(target) else { return }
+                    Task { await self.viewModel.jump(to: target) }
+                },
+                reactionMenu: { [weak self] emoji in self?.reactionMenu(pressed: emoji, on: id) },
+                showProfile: { [weak self] in self?.showProfile(message.sender) },
+                showImage: { [weak self] url, alt, image in
+                    guard let self, !openInAppViewer(url, of: id) else { return }
+                    present(ChatImageViewerController(url: url, image: image, alt: alt), animated: true)
+                },
+                playVideo: { [weak self] url in
+                    guard let self, !openInAppViewer(url, of: id) else { return }
+                    playVideo(url)
+                },
+                openFile: { [weak self] url, filename in await self?.openFile(url, filename: filename) },
+                audioPlayer: audioPlayer,
+                previewURL: { [weak self] id in await self?.viewModel.audioPreviewURL(for: id) },
+                transcription: { [weak self] previewId in self?.transcription(of: previewId, in: id) },
+                showMentionedUser: { [weak self] userId in
+                    // The profile fills in what the network knows about the user.
+                    self?.showProfile(ChatUser(id: userId, name: nil, avatarURL: nil))
+                },
+                openLink: { [weak self] url in self?.openLink(url) },
+                revealSpoilers: { [weak self] in self?.revealSpoilers(of: id) },
+                isEmbedExpanded: { [weak self] index in self?.expandedEmbeds.contains("\(id)|\(index)") ?? false },
+                toggleEmbed: { [weak self] index in self?.toggleEmbed(index, of: id) },
+                customEmoji: { [weak self] key in self?.viewModel.customEmojis[key] },
+                customEmojiImageDidLoad: { [weak self] in self?.customEmojiImagesDidLoad() },
+                canUseButton: { [weak self] button in self?.viewModel.canUse(button, on: message) ?? false },
+                useButton: { [weak self] button in await self?.use(button, on: id) },
+            ),
+            status: status(of: message),
+            statusKey: itemKey(for: id),
+            reminderDue: message.isDeleted ? nil : reminderDates[id],
+            availableWidth: availableWidth,
+        )
+    }
+
+    func chatList(_: ChatListView, kindOf id: String) -> String {
+        switch id {
+        case Self.dividerRow: RowKind.divider
+        case Self.typingRow: RowKind.typing
+        default: id.hasPrefix("m:") ? RowKind.message : RowKind.day
+        }
+    }
+
+    func chatList(_: ChatListView, makeViewOfKind kind: String) -> UIView {
+        switch kind {
+        case RowKind.divider: ChatUnreadDividerCell(frame: .zero)
+        case RowKind.typing: ChatTypingCell(frame: .zero)
+        case RowKind.day: ChatDateHeaderView(frame: .zero)
+        default: ChatMessageCell(frame: .zero)
+        }
+    }
+
+    func chatList(_: ChatListView, configure view: UIView, for id: String) {
+        if let cell = view as? ChatMessageCell, let messageId = messageId(ofRow: id) {
+            configure(cell, for: messageId)
+        } else if let cell = view as? ChatTypingCell {
+            let user = typingNames.first.flatMap { viewModel.typingUser(named: $0) }
+            cell.configure(names: typingNames, user: user, avatarURL: user.flatMap { viewModel.avatarURL(for: $0) }, showsNames: viewModel.showsSenderNames)
+        } else if let header = view as? ChatDateHeaderView, let day = days[id] {
+            header.configure(day: day)
+        }
+    }
+
+    func chatList(_: ChatListView, willReuse view: UIView) {
+        (view as? ChatListRowView)?.prepareForReuse()
+    }
+
+    func chatListAnchorForLayout(_: ChatListView) -> ChatListView.Anchor? {
+        guard hasScrolledInitially else { return nil }
+        return holdsListThroughLayout ? .visible(.top) : anchor()
+    }
+
+    func chatListWillBeginDragging(_: ChatListView) {
+        userHasScrolled = true
+        isAnchoredToDivider = false
+        viewModel.holdSummaryWhileScrolling(true)
+    }
+
+    func chatListDidEndScrolling(_: ChatListView) {
+        viewModel.holdSummaryWhileScrolling(false)
+    }
+
+    func chatListDidScroll(_ list: ChatListView) {
+        // Only the user's own scrolling changes whether the list follows new messages.
+        if list.scrollView.isDragging || list.scrollView.isDecelerating {
+            isPinnedToBottom = isNearBottom
+        }
+        updateJumpToLatestButton()
+        loadMoreIfNeeded()
+        reportVisibleRead()
+        updateFloatingDateHeader()
+        showDateHeaders()
     }
 }
 
