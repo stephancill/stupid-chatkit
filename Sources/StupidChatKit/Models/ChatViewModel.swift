@@ -281,7 +281,7 @@ public struct ChatMessage: Hashable, Identifiable, Sendable {
     public let sender: ChatUser
     public let timestamp: Date?
     public let text: String?
-    /// Inline Markdown, rendered without raw HTML.
+    /// Markdown, rendered without raw HTML.
     public let isMarkdown: Bool
     /// Settable here so links can be drawn as what `ChatKit.resolveLink` returns.
     public internal(set) var embeds: [ChatEmbed]
@@ -1784,14 +1784,14 @@ public class ChatViewModel: ObservableObject {
         return result
     }
 
-    /// Markdown messages render as inline CommonMark, cached per text; raw HTML is never rendered.
+    /// Markdown messages are rendered (`ChatMarkdown`), cached per text; raw HTML is never rendered.
     public func renderedText(for message: ChatMessage) -> AttributedString {
         let text = message.text ?? ""
         guard message.isMarkdown else { return AttributedString(text) }
         if let cached = renderedTextCache[text] {
             return cached
         }
-        let rendered = (try? AttributedString(markdown: text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(text)
+        let rendered = ChatMarkdown.parse(text)
         renderedTextCache[text] = rendered
         return rendered
     }

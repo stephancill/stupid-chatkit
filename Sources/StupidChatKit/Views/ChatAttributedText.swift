@@ -1,6 +1,6 @@
 import UIKit
 
-/// Converts parsed inline Markdown into UIKit attributes; `AttributedString`'s presentation intents carry no fonts.
+/// Converts parsed Markdown into UIKit attributes; `AttributedString`'s presentation intents carry no fonts.
 @MainActor
 enum ChatAttributedText {
     static func make(
@@ -23,13 +23,26 @@ enum ChatAttributedText {
             var font = base
             var attributes: [NSAttributedString.Key: Any] = [.foregroundColor: color]
             var isCode = false
+            switch run[ChatMarkdownBlockAttribute.self] {
+            case let .heading(level):
+                font = base.withSize((base.pointSize * (level <= 2 ? 1.2 : 1)).rounded()).withTraits(.traitBold)
+            case let .item(depth, marker):
+                attributes[.paragraphStyle] = itemStyle(depth: depth, marker: marker, font: base)
+            case .code:
+                isCode = true
+                font = .monospacedSystemFont(ofSize: base.pointSize * 0.85, weight: .regular)
+                attributes[.backgroundColor] = codeBackground
+                attributes[.chatCodeBlock] = true
+            case nil:
+                break
+            }
             if let intent = run.inlinePresentationIntent {
                 if intent.contains(.code) {
                     isCode = true
                     font = .monospacedSystemFont(ofSize: base.pointSize * 0.92, weight: .regular)
                     attributes[.backgroundColor] = codeBackground
                 }
-                var traits: UIFontDescriptor.SymbolicTraits = []
+                var traits = font.fontDescriptor.symbolicTraits.intersection(.traitBold)
                 if intent.contains(.stronglyEmphasized) { traits.insert(.traitBold) }
                 if intent.contains(.emphasized) { traits.insert(.traitItalic) }
                 if !traits.isEmpty {
@@ -65,10 +78,20 @@ enum ChatAttributedText {
         return result
     }
 
+    /// An item's lines start after its marker, under each other.
+    private static func itemStyle(depth: Int, marker: String, font: UIFont) -> NSParagraphStyle {
+        let style = NSMutableParagraphStyle()
+        let start = CGFloat(depth) * font.pointSize
+        let text = start + ceil((marker as NSString).size(withAttributes: [.font: font]).width) + font.pointSize * 0.4
+        style.firstLineHeadIndent = start
+        style.headIndent = text
+        style.tabStops = [NSTextTab(textAlignment: .natural, location: text)]
+        return style
+    }
+
     static let quoteIndent: CGFloat = 12
 
     /// Lines starting with `>` lose the marker and are indented and dimmed; `ChatLinkLabel` draws the bar.
-    /// Messages are parsed as inline Markdown only, so block quotes are found here, line by line.
     private static func formatQuotes(in text: NSMutableAttributedString, color: UIColor) {
         let style = NSMutableParagraphStyle()
         style.firstLineHeadIndent = quoteIndent
@@ -80,7 +103,7 @@ enum ChatAttributedText {
         // Back to front, so removing a marker doesn't move the lines before it.
         for line in lines.reversed() {
             let string = (text.string as NSString).substring(with: line)
-            guard string.hasPrefix(">") else { continue }
+            guard string.hasPrefix(">"), text.attribute(.chatCodeBlock, at: line.location, effectiveRange: nil) == nil else { continue }
             let marker = string.hasPrefix("> ") ? 2 : 1
             text.deleteCharacters(in: NSRange(location: line.location, length: marker))
             let quoted = NSRange(location: line.location, length: line.length - marker)
@@ -194,6 +217,8 @@ extension NSAttributedString.Key {
     static let chatMention = NSAttributedString.Key("ChatMention")
     /// A block quote line, drawn with a bar at its leading edge.
     static let chatQuote = NSAttributedString.Key("ChatQuote")
+    /// A block of code.
+    static let chatCodeBlock = NSAttributedString.Key("ChatCodeBlock")
     /// Hidden spoiler text, drawn as dots in the attribute's color until tapped.
     static let chatSpoiler = NSAttributedString.Key("ChatSpoiler")
 }
