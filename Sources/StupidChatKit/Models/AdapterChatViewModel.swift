@@ -315,11 +315,11 @@ public protocol ChatReadOnlyAccess: ChatAdapter {
 }
 
 /// An adapter whose in-flight work the user can stop, such as an assistant still answering. While `isBusy`, the
-/// composer's send button becomes a stop button in place of send; tapping it calls `stop()`. The adapter calls
-/// `onChange` when `isBusy` changes.
+/// composer's send button is a stop button until there's something to send; tapping it calls `stop()`. Messages can be
+/// sent while busy, and the adapter decides when they're taken in. It calls `onChange` when `isBusy` changes.
 @MainActor
 public protocol ChatStoppable: ChatAdapter {
-    /// Read whenever the composer updates. While true the send button is a stop button.
+    /// Read whenever the composer updates. While true the send button stops when the composer is empty.
     var isBusy: Bool { get }
     /// The user tapped stop.
     func stop()

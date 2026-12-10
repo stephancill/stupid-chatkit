@@ -406,8 +406,8 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
         textView.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         textView.delegate = self
         textView.onReturn = { [weak self] in
-            // While the agent works the button is a stop button; Return shouldn't trigger stop.
-            guard let self, !isBusy, sendButton.isEnabled else { return }
+            // Return shouldn't trigger stop.
+            guard let self, !showsStop, sendButton.isEnabled else { return }
             send()
         }
         textView.onEscape = { [weak self] in self?.goBack() }
@@ -444,7 +444,7 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
         sendButton.accessibilityLabel = "Send"
         sendButton.addAction(UIAction { [weak self] _ in
             guard let self else { return }
-            if isBusy { viewModel.stopBusyWork() } else { send() }
+            if showsStop { viewModel.stopBusyWork() } else { send() }
         }, for: .primaryActionTriggered)
 
         var stickerConfiguration = UIButton.Configuration.plain()
@@ -1202,16 +1202,14 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
         attachButton.isEnabled = attaches
         attachButton.alpha = attaches ? 1 : 0.35
         stickerButton.isHidden = !viewModel.offersStickers || editingMessage != nil || isReadOnly
-        // While the adapter is busy (an assistant answering) the send button becomes a stop button.
-        let sendImage = isBusy ? "stop.circle.fill" : (editingMessage == nil ? "arrow.up.circle.fill" : "checkmark.circle.fill")
+        let sendImage = showsStop ? "stop.circle.fill" : (editingMessage == nil ? "arrow.up.circle.fill" : "checkmark.circle.fill")
         if sendButton.configuration?.image != UIImage(systemName: sendImage) {
             sendButton.configuration?.image = UIImage(systemName: sendImage)
-            sendButton.accessibilityLabel = isBusy ? "Stop" : (editingMessage == nil ? "Send" : "Save")
+            sendButton.accessibilityLabel = showsStop ? "Stop" : (editingMessage == nil ? "Send" : "Save")
         }
 
-        let hasContent = !attachments.isEmpty || forwarding != nil || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         // The send button appears only once there is something to send, like Messages — or as a stop button while busy.
-        let showsSend = isBusy || hasContent || isSending
+        let showsSend = showsStop || hasContent || isSending
         let showsVoice = !showsSend && viewModel.offersVoiceNotes && editingMessage == nil && !isReadOnly
         let trailingMargin: CGFloat = showsSend || isRecording ? 4 : 14
         if sendButton.isHidden == showsSend || voiceButton.isHidden == showsVoice || pillStack.directionalLayoutMargins.trailing != trailingMargin {
@@ -1228,8 +1226,8 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
             }
         }
         voiceButton.isEnabled = !isReadOnly
-        sendButton.isEnabled = isBusy || (!isSending && !isReadOnly && hasContent)
-        sendButton.configuration?.showsActivityIndicator = isSending && !isBusy
+        sendButton.isEnabled = showsStop || (!isSending && !isReadOnly && hasContent)
+        sendButton.configuration?.showsActivityIndicator = isSending && !showsStop
         view.setNeedsLayout()
     }
 
@@ -1355,6 +1353,16 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
         list.scroll(to: .bottom, animated: animated)
         updateJumpToLatestButton()
         updateFloatingDateHeader()
+    }
+
+    private var hasContent: Bool {
+        !attachments.isEmpty || forwarding != nil || !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// While the adapter is busy (an assistant answering) the send button is a stop button, until there's something
+    /// to send.
+    private var showsStop: Bool {
+        isBusy && editingMessage == nil && !hasContent
     }
 
     private func send() {
