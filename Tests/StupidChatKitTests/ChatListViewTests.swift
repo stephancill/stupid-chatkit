@@ -253,6 +253,28 @@ final class ChatListViewTests: XCTestCase {
         XCTAssertTrue(list.view(for: "m95")?.layer.animation(forKey: "chat-list-track") === moving)
     }
 
+    /// Scrolling up through a message many screens tall brings the rows above it back, and the content above is cut to
+    /// what they need: the message stays where it was on screen.
+    func testScrollingUpToTheTopOfATallMessageKeepsItInPlace() throws {
+        let rows = Rows()
+        rows.heights["m2"] = 4000
+        let window = UIWindow(frame: CGRect(origin: .zero, size: size))
+        window.isHidden = false
+        let list = makeList(rows, in: window)
+        list.apply(ids: ids(0 ..< 3), anchor: .bottom)
+        XCTAssertNil(list.view(for: "m0"))
+
+        var top = try XCTUnwrap(list.frame(of: "m2")).minY
+        while list.view(for: "m0") == nil, top < 0 {
+            list.scrollView.contentOffset.y -= 100
+            let now = try XCTUnwrap(list.frame(of: "m2")).minY
+            XCTAssertEqual(now, top + 100, accuracy: 0.5)
+            top = now
+        }
+        XCTAssertNotNil(list.view(for: "m0"))
+        XCTAssertEqual(list.distanceFromTop ?? -1, 100 - top, accuracy: 0.5)
+    }
+
     /// A plain scroll view leaves a touch that starts on a button with the button; the list scrolls, as a table does.
     func testADragThatStartsOnAButtonScrollsTheList() {
         let list = makeList(Rows())

@@ -631,12 +631,15 @@ final class ChatListView: UIView, UIScrollViewDelegate {
         } else {
             last.maxY + Self.slack
         }
+        // The offset is taken before the size changes: a scroll view under the finger or in its momentum pulls its
+        // offset into a smaller size at once, which would put the rows, moved by `delta`, off the screen.
+        let offset = offsetY
         let size = CGSize(width: rowWidth, height: height)
         if scrollView.contentSize != size {
             scrollView.contentSize = size
         }
         if delta != 0 {
-            scrollView.contentOffset.y += delta
+            scrollView.contentOffset.y = offset + delta
         }
     }
 
