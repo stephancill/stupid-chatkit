@@ -35,6 +35,7 @@ final class ChatMediaPicker: UIViewController, UICollectionViewDataSource, UICol
     private let limit: Int
     private let onChoose: (Choice) -> Void
     private var assets: PHFetchResult<PHAsset>?
+    private var fetchGeneration = 0
     /// Picked assets' local identifiers, in the order they were picked.
     private var picked: [String] = []
     private let imageManager = PHCachingImageManager()
@@ -170,16 +171,35 @@ final class ChatMediaPicker: UIViewController, UICollectionViewDataSource, UICol
         }
     }
 
+    /// Fetches off the main actor: the query took about 0.4 s on an iPhone 15 Pro, hanging the sheet as it opened.
+    /// A fetch that finishes after a newer one started is dropped.
     private func fetchAssets() {
+        fetchGeneration += 1
+        let generation = fetchGeneration
+        Task { [weak self] in
+            let library = await Self.recentPhotos()
+            guard let self, generation == fetchGeneration else { return }
+            assets = library.assets
+            picked.removeAll { !library.ids.contains($0) }
+            hasAccess = true
+            updateTitle()
+            reload()
+        }
+    }
+
+    /// A fetch result is immutable and safe to read from any thread.
+    private struct RecentPhotos: @unchecked Sendable {
+        let assets: PHFetchResult<PHAsset>
+        let ids: Set<String>
+    }
+
+    @concurrent
+    private nonisolated static func recentPhotos() async -> RecentPhotos {
         let options = PHFetchOptions()
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
         options.fetchLimit = 500
-        assets = PHAsset.fetchAssets(with: .image, options: options)
-        let ids = Set((0 ..< (assets?.count ?? 0)).compactMap { assets?[$0].localIdentifier })
-        picked.removeAll { !ids.contains($0) }
-        hasAccess = true
-        updateTitle()
-        reload()
+        let assets = PHAsset.fetchAssets(with: .image, options: options)
+        return RecentPhotos(assets: assets, ids: Set((0 ..< assets.count).map { assets[$0].localIdentifier }))
     }
 
     private func reload() {
