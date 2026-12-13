@@ -501,6 +501,8 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
         pillStack.spacing = 4
         pillStack.isLayoutMarginsRelativeArrangement = true
         pillStack.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 4, leading: 14, bottom: 4, trailing: 14)
+        // A trailing button collapsing or growing as it swaps would otherwise draw past the pill.
+        pillStack.clipsToBounds = true
         sendButton.isHidden = true
         inputPill.contentView.addSubview(pillStack)
         pillStack.pinToEdges(of: inputPill.contentView)
@@ -1221,6 +1223,7 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
                 }
                 if voiceButton.isHidden == showsVoice {
                     voiceButton.isHidden = !showsVoice
+                    voiceButton.alpha = showsVoice ? 1 : 0
                 }
                 pillStack.directionalLayoutMargins.trailing = trailingMargin
                 inputPill.layoutIfNeeded()
