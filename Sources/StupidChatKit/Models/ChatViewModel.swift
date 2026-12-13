@@ -645,6 +645,8 @@ public class ChatViewModel: ObservableObject {
     @Published public internal(set) var isLoadingLater = false
     @Published public internal(set) var isSending = false
     @Published public internal(set) var canAttach = false
+    /// Whether the attachment sheet, the library, the camera and drops offer videos (`ChatVideoSending`).
+    public internal(set) var attachesVideos = false
     @Published public internal(set) var canReact = false
     /// The only emoji the network takes as reactions; nil when it takes any.
     @Published public internal(set) var reactionChoices: [String]?

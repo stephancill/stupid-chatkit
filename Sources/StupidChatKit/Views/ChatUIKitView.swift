@@ -1,3 +1,4 @@
+import AVKit
 import Combine
 import PhotosUI
 import QuickLook
@@ -1460,10 +1461,10 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
 
     // MARK: - Attachments
 
-    /// Recent photos to pick from, with the camera, the whole library and Files.
+    /// Recent photos (and videos, for `ChatVideoSending`) to pick from, with the camera, the whole library and Files.
     private func presentMediaPicker() {
         let room = ChatViewModel.maxAttachments - attachments.count
-        let picker = ChatMediaPicker(limit: room) { [weak self] choice in
+        let picker = ChatMediaPicker(limit: room, videos: viewModel.attachesVideos) { [weak self] choice in
             guard let self else { return }
             switch choice {
             case let .assets(assets):
@@ -1485,12 +1486,24 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
     private func presentCamera() {
         let camera = UIImagePickerController()
         camera.sourceType = .camera
+        if viewModel.attachesVideos {
+            camera.mediaTypes = [UTType.image.identifier, UTType.movie.identifier]
+            camera.videoQuality = .typeHigh
+        }
         camera.delegate = self
         present(camera, animated: true)
     }
 
     func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
         picker.dismiss(animated: true)
+        if let video = info[.mediaURL] as? URL {
+            do {
+                try stage([ChatVideoFiles.attachment(copying: video, filename: "video.\(video.pathExtension.isEmpty ? "mov" : video.pathExtension.lowercased())")])
+            } catch {
+                viewModel.errorMessage = error.localizedDescription
+            }
+            return
+        }
         guard let image = info[.originalImage] as? UIImage, let data = ChatImageEncoding.jpeg(from: image) else { return }
         stage([ChatAttachment(data: data, mimeType: "image/jpeg", filename: "photo.jpg", isImage: true)])
     }
@@ -1765,10 +1778,13 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
         }
     }
 
-    /// Picks as many photos as the composer still has room for; they are added after what's already staged.
+    /// Picks as many photos (and videos, for `ChatVideoSending`) as the composer still has room for; they are added
+    /// after what's already staged.
     private func presentPhotoPicker() {
-        var configuration = PHPickerConfiguration()
-        configuration.filter = .images
+        var configuration = PHPickerConfiguration(photoLibrary: .shared())
+        configuration.filter = viewModel.attachesVideos ? .any(of: [.images, .videos]) : .images
+        // Videos as they are, not transcoded to a compatible format first.
+        configuration.preferredAssetRepresentationMode = .current
         configuration.selectionLimit = max(1, ChatViewModel.maxAttachments - attachments.count)
         configuration.selection = .ordered
         let picker = PHPickerViewController(configuration: configuration)
@@ -1788,15 +1804,20 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
         stageImages(from: results.map(\.itemProvider))
     }
 
-    /// Loads the images together and stages them in the order given, up to the composer's limit.
+    /// Loads the images (and videos, for `ChatVideoSending`) together and stages them in the order given, up to the
+    /// composer's limit.
     private func stageImages(from providers: [NSItemProvider]) {
+        let videos = viewModel.attachesVideos
         guard !providers.isEmpty else { return }
         Task { @MainActor [weak self] in
             let loaded = await withTaskGroup(of: (Int, ChatAttachment?).self) { group in
                 for (index, provider) in providers.enumerated() {
                     // NSItemProvider loads on its own queues; it's only handed over here.
                     nonisolated(unsafe) let provider = provider
-                    group.addTask { await (index, Self.imageAttachment(from: provider)) }
+                    group.addTask {
+                        if videos, let video = await ChatVideoFiles.attachment(from: provider) { return (index, video) }
+                        return await (index, Self.imageAttachment(from: provider))
+                    }
                 }
                 var loaded = [ChatAttachment?](repeating: nil, count: providers.count)
                 for await (index, attachment) in group {
@@ -1815,6 +1836,7 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
     }
 
     private nonisolated static func imageAttachment(from provider: NSItemProvider) async -> ChatAttachment? {
+        guard provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) else { return nil }
         let baseName = provider.suggestedName.map { ($0 as NSString).deletingPathExtension } ?? "photo"
         if provider.hasItemConformingToTypeIdentifier(UTType.gif.identifier) {
             // Keep GIFs as is so they stay animated.
@@ -1854,6 +1876,8 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
                 thumbnail.addGestureRecognizer(ChatActionTapGesture { [weak self] in self?.showStagedImage(attachment, image: image) })
                 thumbnail.widthAnchor.constraint(equalToConstant: 52).isActive = true
                 content = thumbnail
+            } else if ChatVideoFiles.isVideo(attachment) {
+                content = stagedVideoTile(attachment)
             } else {
                 let icon = UIImageView(image: UIImage(systemName: "doc.fill"))
                 icon.tintColor = .secondaryLabel
@@ -1898,6 +1922,60 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
                 remove.heightAnchor.constraint(equalToConstant: 24),
             ])
             attachmentStrip.addArrangedSubview(tile)
+        }
+    }
+
+    /// A staged video: its first frame with a play symbol, playing full screen when tapped.
+    private func stagedVideoTile(_ attachment: ChatAttachment) -> UIView {
+        let thumbnail = UIImageView()
+        thumbnail.backgroundColor = .secondarySystemFill
+        thumbnail.contentMode = .scaleAspectFill
+        thumbnail.clipsToBounds = true
+        thumbnail.layer.cornerRadius = 8
+        thumbnail.layer.cornerCurve = .continuous
+        thumbnail.isUserInteractionEnabled = true
+        thumbnail.isAccessibilityElement = true
+        thumbnail.accessibilityLabel = "Attached Video"
+        thumbnail.accessibilityTraits = .button
+        thumbnail.widthAnchor.constraint(equalToConstant: 52).isActive = true
+        let play = UIImageView(image: UIImage(systemName: "play.fill", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold)))
+        play.tintColor = .white
+        play.layer.shadowColor = UIColor.black.cgColor
+        play.layer.shadowOpacity = 0.6
+        play.layer.shadowRadius = 2
+        play.layer.shadowOffset = .zero
+        play.translatesAutoresizingMaskIntoConstraints = false
+        thumbnail.addSubview(play)
+        NSLayoutConstraint.activate([
+            play.centerXAnchor.constraint(equalTo: thumbnail.centerXAnchor),
+            play.centerYAnchor.constraint(equalTo: thumbnail.centerYAnchor),
+        ])
+        let file = stagedFile(attachment)
+        if let file {
+            thumbnail.addGestureRecognizer(ChatActionTapGesture { [weak self] in
+                let player = AVPlayerViewController()
+                player.player = AVPlayer(url: file)
+                self?.present(player, animated: true) { player.player?.play() }
+            })
+            Task { @MainActor [weak thumbnail] in
+                thumbnail?.image = await ChatVideoFiles.poster(for: file)
+            }
+        }
+        return thumbnail
+    }
+
+    /// A staged file on disk, written once per file and name, for players that read files.
+    private func stagedFile(_ attachment: ChatAttachment) -> URL? {
+        let folder = FileManager.default.temporaryDirectory.appending(path: "staged-\(attachment.data.count)-\(attachment.data.hashValue)", directoryHint: .isDirectory)
+        let url = folder.appending(path: attachment.filename)
+        if FileManager.default.fileExists(atPath: url.path) { return url }
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try attachment.data.write(to: url)
+            return url
+        } catch {
+            viewModel.errorMessage = error.localizedDescription
+            return nil
         }
     }
 
@@ -1975,7 +2053,7 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
     }
 
     private func dropsImage(_ session: UIDropSession) -> Bool {
-        viewModel.canAttach && editingMessage == nil && session.items.count <= ChatViewModel.maxAttachments - attachments.count && session.hasItemsConforming(toTypeIdentifiers: [UTType.image.identifier])
+        viewModel.canAttach && editingMessage == nil && session.items.count <= ChatViewModel.maxAttachments - attachments.count && session.hasItemsConforming(toTypeIdentifiers: viewModel.attachesVideos ? [UTType.image.identifier, UTType.movie.identifier] : [UTType.image.identifier])
     }
 
     /// An image dropped anywhere on the chat is staged like one picked from Photos; text goes into the composer,

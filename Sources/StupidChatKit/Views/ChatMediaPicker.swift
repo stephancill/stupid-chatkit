@@ -2,7 +2,8 @@ import Photos
 import UIKit
 import UniformTypeIdentifiers
 
-/// The composer's attachment sheet: a strip of the user's recent photos to pick from in order, the camera and Files
+/// The composer's attachment sheet: a strip of the user's recent photos (and videos, for `ChatVideoSending`) to pick
+/// from in order, the camera and Files
 /// below it, and the whole library from the top bar. The sheet opens as tall as what it shows; pulled up to full
 /// height, the strip becomes a grid of the recent photos, keeping what's picked.
 final class ChatMediaPicker: UIViewController, UICollectionViewDataSource, UICollectionViewDelegate,
@@ -33,6 +34,7 @@ final class ChatMediaPicker: UIViewController, UICollectionViewDataSource, UICol
     private static let rowHeight: CGFloat = 52
 
     private let limit: Int
+    private let videos: Bool
     private let onChoose: (Choice) -> Void
     private var assets: PHFetchResult<PHAsset>?
     private var fetchGeneration = 0
@@ -50,8 +52,9 @@ final class ChatMediaPicker: UIViewController, UICollectionViewDataSource, UICol
     })
     private lazy var addItem = UIBarButtonItem(title: "Add", primaryAction: UIAction { [weak self] _ in self?.add() })
 
-    init(limit: Int, onChoose: @escaping (Choice) -> Void) {
+    init(limit: Int, videos: Bool, onChoose: @escaping (Choice) -> Void) {
         self.limit = max(1, limit)
+        self.videos = videos
         self.onChoose = onChoose
         super.init(nibName: nil, bundle: nil)
         if UIImagePickerController.isSourceTypeAvailable(.camera) {
@@ -176,8 +179,9 @@ final class ChatMediaPicker: UIViewController, UICollectionViewDataSource, UICol
     private func fetchAssets() {
         fetchGeneration += 1
         let generation = fetchGeneration
+        let videos = videos
         Task { [weak self] in
-            let library = await Self.recentPhotos()
+            let library = await Self.recentPhotos(videos: videos)
             guard let self, generation == fetchGeneration else { return }
             assets = library.assets
             picked.removeAll { !library.ids.contains($0) }
@@ -194,11 +198,17 @@ final class ChatMediaPicker: UIViewController, UICollectionViewDataSource, UICol
     }
 
     @concurrent
-    private nonisolated static func recentPhotos() async -> RecentPhotos {
+    private nonisolated static func recentPhotos(videos: Bool) async -> RecentPhotos {
         let options = PHFetchOptions()
         options.sortDescriptors = [NSSortDescriptor(key: "creationDate", ascending: false)]
         options.fetchLimit = 500
-        let assets = PHAsset.fetchAssets(with: .image, options: options)
+        let assets: PHFetchResult<PHAsset>
+        if videos {
+            options.predicate = NSPredicate(format: "mediaType == %d || mediaType == %d", PHAssetMediaType.image.rawValue, PHAssetMediaType.video.rawValue)
+            assets = PHAsset.fetchAssets(with: options)
+        } else {
+            assets = PHAsset.fetchAssets(with: .image, options: options)
+        }
         return RecentPhotos(assets: assets, ids: Set((0 ..< assets.count).map { assets[$0].localIdentifier }))
     }
 
@@ -305,6 +315,7 @@ final class ChatMediaPicker: UIViewController, UICollectionViewDataSource, UICol
         cell.assetId = asset.localIdentifier
         cell.contentView.layer.cornerRadius = expanded ? 0 : 12
         cell.order = picked.firstIndex(of: asset.localIdentifier).map { $0 + 1 }
+        cell.duration = asset.mediaType == .video ? ChatVideoFiles.duration(asset.duration) : nil
         let options = PHImageRequestOptions()
         options.deliveryMode = .opportunistic
         options.isNetworkAccessAllowed = true
@@ -355,8 +366,10 @@ final class ChatMediaPicker: UIViewController, UICollectionViewDataSource, UICol
     // MARK: - Loading picked photos
 
     /// The picked photo as the composer stages it: GIFs as they are, so they stay animated; anything else as JPEG.
+    /// A video as it is.
     @MainActor
     static func attachment(for asset: PHAsset) async -> ChatAttachment? {
+        if asset.mediaType == .video { return await ChatVideoFiles.attachment(for: asset) }
         let baseName = PHAssetResource.assetResources(for: asset).first.map { ($0.originalFilename as NSString).deletingPathExtension } ?? "photo"
         let options = PHImageRequestOptions()
         options.deliveryMode = .highQualityFormat
@@ -385,7 +398,17 @@ private final class ChatMediaPickerCell: UICollectionViewCell {
         didSet { updateBadge() }
     }
 
+    /// A video's length, in the bottom corner as in Photos.
+    var duration: String? {
+        didSet {
+            durationLabel.text = duration
+            durationLabel.isHidden = duration == nil
+            updateBadge()
+        }
+    }
+
     private let badge = UILabel()
+    private let durationLabel = UILabel()
     private let dim = UIView()
 
     override init(frame: CGRect) {
@@ -422,6 +445,19 @@ private final class ChatMediaPickerCell: UICollectionViewCell {
             badge.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 6),
             badge.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -6),
         ])
+        durationLabel.translatesAutoresizingMaskIntoConstraints = false
+        durationLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        durationLabel.textColor = .white
+        durationLabel.layer.shadowColor = UIColor.black.cgColor
+        durationLabel.layer.shadowOpacity = 0.6
+        durationLabel.layer.shadowRadius = 2
+        durationLabel.layer.shadowOffset = .zero
+        durationLabel.isHidden = true
+        contentView.addSubview(durationLabel)
+        NSLayoutConstraint.activate([
+            durationLabel.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -6),
+            durationLabel.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -4),
+        ])
         isAccessibilityElement = true
         accessibilityTraits = .button
         updateBadge()
@@ -437,13 +473,14 @@ private final class ChatMediaPickerCell: UICollectionViewCell {
         imageView.image = nil
         assetId = nil
         order = nil
+        duration = nil
     }
 
     private func updateBadge() {
         badge.text = order.map(String.init)
         badge.backgroundColor = order == nil ? UIColor.black.withAlphaComponent(0.15) : tintColor
         dim.isHidden = order == nil
-        accessibilityLabel = "Photo"
+        accessibilityLabel = duration.map { "Video, \($0)" } ?? "Photo"
         accessibilityValue = order.map { "Selected, \($0)" }
         accessibilityTraits = order == nil ? .button : [.button, .selected]
     }

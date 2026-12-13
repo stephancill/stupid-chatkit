@@ -1459,6 +1459,12 @@ final class ChatMessageCell: ChatListRowView, UIGestureRecognizerDelegate, UICon
             Self.sizeAsMedia(video, aspectRatio: aspectRatio)
             if let posterURL {
                 loadImage(posterURL, into: video.posterView)
+            } else if url.isFileURL {
+                // A video on the device without a poster shows its first frame.
+                imageTasks.append(Task { [weak video] in
+                    guard let poster = await ChatVideoFiles.poster(for: url), !Task.isCancelled else { return }
+                    video?.posterView.image = poster
+                })
             }
             video.addGestureRecognizer(ChatActionTapGesture { [weak self] in self?.actions.playVideo(url) })
             return video

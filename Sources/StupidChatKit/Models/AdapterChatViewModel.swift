@@ -460,6 +460,11 @@ public protocol ChatVoiceSending: ChatAdapter {
 @MainActor
 public protocol ChatAlbumSending: ChatAdapter {}
 
+/// Videos from Photos and the camera, staged as they are (QuickTime or MPEG-4) alongside photos. Without the ability
+/// the attachment sheet, the photo library, the camera and drops offer images only; Files takes any file either way.
+@MainActor
+public protocol ChatVideoSending: ChatAdapter {}
+
 /// Text that runs a command rather than posting a message, which may post nothing.
 @MainActor
 public protocol ChatCommanding: ChatAdapter {
@@ -571,6 +576,7 @@ public final class AdapterChatViewModel<Adapter: ChatAdapter>: ChatViewModel {
             draftStore: draftStore,
         )
         tracksUnseenReactions = adapter is any ChatUnseenReactions
+        attachesVideos = adapter is any ChatVideoSending
         reportsSummary = false
         showsReadReceipts = adapter is any ChatReadReceipts
         adapter.onChange = { [weak self] in self?.adapterDidChange() }

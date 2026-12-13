@@ -37,7 +37,7 @@ targets: [
 
 `stupid-app` builds apps with package dependencies from 0.0.27.
 
-Chats that take attachments show the user's recent photos and offer the camera, so the app's `Info.plist` needs `NSPhotoLibraryUsageDescription` and `NSCameraUsageDescription`; without them iOS ends the app when the attachment sheet opens. Voice messages need `NSMicrophoneUsageDescription`.
+Chats that take attachments show the user's recent photos and offer the camera, so the app's `Info.plist` needs `NSPhotoLibraryUsageDescription` and `NSCameraUsageDescription`; without them iOS ends the app when the attachment sheet opens. Adapters that adopt `ChatVideoSending` are offered videos too; recording one with the camera needs `NSMicrophoneUsageDescription` for its sound. Voice messages need `NSMicrophoneUsageDescription`.
 
 ## Use
 

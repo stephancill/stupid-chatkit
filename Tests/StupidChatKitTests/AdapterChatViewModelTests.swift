@@ -436,6 +436,11 @@ final class AdapterChatViewModelTests: XCTestCase {
         chat.disconnect()
     }
 
+    func testOnlyAnAdapterThatSendsVideosIsOfferedThem() {
+        XCTAssertFalse(makeChat(FakeAdapter()).attachesVideos)
+        XCTAssertTrue(makeChat(FakeVideoAdapter()).attachesVideos)
+    }
+
     func testAFailedAlbumPutsEveryFileBack() async {
         let adapter = FakeAlbumAdapter()
         adapter.acceptsAttachments = true
@@ -1558,6 +1563,8 @@ private class FakeAdapter: ChatAdapter {
 /// Keeps what it last rendered, as network adapters do, and answers reactors from it.
 @MainActor
 private final class FakeAlbumAdapter: FakeAdapter, ChatAlbumSending {}
+
+private final class FakeVideoAdapter: FakeAdapter, ChatVideoSending {}
 
 private final class FakeRenderStateAdapter: FakeAdapter {
     private var rendered: Set<String> = []
