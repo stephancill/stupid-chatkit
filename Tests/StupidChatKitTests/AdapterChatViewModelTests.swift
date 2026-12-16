@@ -490,6 +490,22 @@ final class AdapterChatViewModelTests: XCTestCase {
         chat.disconnect()
     }
 
+    /// A row rebuilt for a message the open chat hasn't loaded keeps the network's state until the chat has it.
+    func testAnOpenChatDoesNotReportOverARowNamingAMessageItLacks() async {
+        let adapter = FakeAdapter()
+        adapter.pages = [[message(1), message(2)]]
+        let chat = makeChat(adapter)
+        await chat.connect()
+        var reports: [String] = []
+        chat.summaryDidChange = { latest, _, unread, _ in reports.append("\(latest?.id ?? "-"):\(unread)") }
+        chat.rowWasRebuilt(unreadCount: 5, latestMessageId: "3")
+        XCTAssertEqual(reports, [], "the chat is behind the row")
+        XCTAssertEqual(chat.listedUnreadCount, 5)
+        chat.rowWasRebuilt(unreadCount: 1, latestMessageId: "2")
+        XCTAssertEqual(reports.count, 1, "the chat holds the row's message")
+        chat.disconnect()
+    }
+
     /// Once the loaded messages reach the read position, the chat's own count is the whole count.
     func testAChatWhoseUnreadAreAllLoadedReportsItsOwnCount() async {
         let adapter = FakeAdapter()

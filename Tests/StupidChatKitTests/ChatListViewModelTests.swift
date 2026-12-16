@@ -251,8 +251,11 @@ final class ChatListViewModelTests: XCTestCase {
         var newer = stale
         newer.latestMessageId = "3"
         newer.unreadCount = 2
+        newer.preview = "newer"
         list.updateChats([newer], accountId: "telegram")
         XCTAssertEqual(list.chats.first?.unreadCount, 2, "a row with a newer message is the network's")
+        XCTAssertEqual(list.chats.first?.preview, "newer")
+        XCTAssertEqual(list.chats.first?.latestMessageId, "3")
     }
 
     /// Read elsewhere (in another app, or after the chat closed), the rebuilt row names the same latest message with

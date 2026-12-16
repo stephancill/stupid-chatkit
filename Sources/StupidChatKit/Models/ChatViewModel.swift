@@ -861,12 +861,16 @@ public class ChatViewModel: ObservableObject {
 
     /// The unread count of the chat's Chats row as its network last built it (`ChatListViewModel.follow`), which
     /// counts messages the chat may not have loaded.
-    var listedUnreadCount: Int? {
-        didSet {
-            if listedUnreadCount != oldValue {
-                reportSummary()
-            }
-        }
+    var listedUnreadCount: Int?
+
+    /// The network rebuilt the chat's Chats row. A new count is reported back as the chat sees it, unless the row
+    /// names a message the chat doesn't hold yet: the chat is then the one behind, and its older message and count
+    /// would replace the row's. It reports once that message loads.
+    func rowWasRebuilt(unreadCount: Int, latestMessageId: String?) {
+        guard unreadCount != listedUnreadCount else { return }
+        listedUnreadCount = unreadCount
+        if let latestMessageId, message(withId: latestMessageId) == nil { return }
+        reportSummary()
     }
 
     /// The count the chat reports to its row: `unreadCount` counts only loaded history, so a chat that networks

@@ -437,7 +437,7 @@ public final class ChatListViewModel<Destination: Hashable & Codable & Sendable>
         followedChats = followedChats.filter { $0.value.viewModel != nil }
         for row in rows {
             guard let viewModel = followedChats[row.id]?.viewModel else { continue }
-            viewModel.listedUnreadCount = row.unreadCount
+            viewModel.rowWasRebuilt(unreadCount: row.unreadCount, latestMessageId: row.latestMessageId)
             guard let latest = row.latestMessageId, latest != viewModel.latestMessageId else { continue }
             viewModel.rowDidChange(latestMessageId: latest)
         }
