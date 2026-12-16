@@ -420,11 +420,11 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
             guard let self, let message = viewModel.lastEditableMessage else { return }
             beginEditing(message.id)
         }
-        textView.canPasteImage = { [weak self] in
+        textView.isPastedFile = { [weak self] in
             guard let self else { return false }
-            return viewModel.canAttach && editingMessage == nil
+            return viewModel.canAttach && editingMessage == nil && ChatPastedFiles.holdsFile($0, videos: viewModel.attachesVideos)
         }
-        textView.onPasteImage = { [weak self] in self?.stageImages(from: [$0]) }
+        textView.onPasteFiles = { [weak self] in self?.stageFiles(from: $0) }
         textView.accessibilityLabel = "Message"
         textViewHeight = textView.heightAnchor.constraint(equalToConstant: minimumTextHeight)
         textViewHeight.isActive = true
@@ -1804,12 +1804,11 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
 
     func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
         picker.dismiss(animated: true)
-        stageImages(from: results.map(\.itemProvider))
+        stageFiles(from: results.map(\.itemProvider))
     }
 
-    /// Loads the images (and videos, for `ChatVideoSending`) together and stages them in the order given, up to the
-    /// composer's limit.
-    private func stageImages(from providers: [NSItemProvider]) {
+    /// Loads what was picked, pasted or dropped together and stages it in the order given, up to the composer's limit.
+    private func stageFiles(from providers: [NSItemProvider]) {
         let videos = viewModel.attachesVideos
         guard !providers.isEmpty else { return }
         Task { @MainActor [weak self] in
@@ -1819,7 +1818,8 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
                     nonisolated(unsafe) let provider = provider
                     group.addTask {
                         if videos, let video = await ChatVideoFiles.attachment(from: provider) { return (index, video) }
-                        return await (index, Self.imageAttachment(from: provider))
+                        if let image = await Self.imageAttachment(from: provider) { return (index, image) }
+                        return await (index, ChatPastedFiles.attachment(from: provider))
                     }
                 }
                 var loaded = [ChatAttachment?](repeating: nil, count: providers.count)
@@ -1829,6 +1829,9 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
                 return loaded.compactMap(\.self)
             }
             self?.stage(loaded)
+            if loaded.count < providers.count {
+                self?.viewModel.errorMessage = providers.count == 1 ? "Couldn't attach the file." : "Some files couldn't be attached."
+            }
         }
     }
 
@@ -2055,18 +2058,21 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
         }
     }
 
-    private func dropsImage(_ session: UIDropSession) -> Bool {
-        viewModel.canAttach && editingMessage == nil && session.items.count <= ChatViewModel.maxAttachments - attachments.count && session.hasItemsConforming(toTypeIdentifiers: viewModel.attachesVideos ? [UTType.image.identifier, UTType.movie.identifier] : [UTType.image.identifier])
+    /// The files a drop would attach, none when there's no room for them all.
+    private func droppedFiles(_ session: UIDropSession) -> [NSItemProvider] {
+        guard viewModel.canAttach, editingMessage == nil else { return [] }
+        let files = session.items.map(\.itemProvider).filter { ChatPastedFiles.holdsFile($0, videos: viewModel.attachesVideos) }
+        return files.count <= ChatViewModel.maxAttachments - attachments.count ? files : []
     }
 
-    /// An image dropped anywhere on the chat is staged like one picked from Photos; text goes into the composer,
-    /// which no longer takes drops itself.
+    /// Files dropped anywhere on the chat are staged like picked ones; text goes into the composer, which no longer
+    /// takes drops itself.
     func dropInteraction(_: UIDropInteraction, canHandle session: UIDropSession) -> Bool {
         canDrop(session)
     }
 
     func dropInteraction(_: UIDropInteraction, sessionDidEnter session: UIDropSession) {
-        setDropHighlighted(dropsImage(session))
+        setDropHighlighted(!droppedFiles(session).isEmpty)
     }
 
     func dropInteraction(_: UIDropInteraction, sessionDidUpdate _: UIDropSession) -> UIDropProposal {
@@ -2086,13 +2092,14 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
     }
 
     private func canDrop(_ session: UIDropSession) -> Bool {
-        dropsImage(session) || (textView.isEditable && session.canLoadObjects(ofClass: String.self))
+        !droppedFiles(session).isEmpty || (textView.isEditable && session.canLoadObjects(ofClass: String.self))
     }
 
     private func performDrop(_ session: UIDropSession) {
         setDropHighlighted(false)
-        if dropsImage(session) {
-            stageImages(from: session.items.map(\.itemProvider))
+        let files = droppedFiles(session)
+        if !files.isEmpty {
+            stageFiles(from: files)
             return
         }
         _ = session.loadObjects(ofClass: String.self) { [weak self] strings in

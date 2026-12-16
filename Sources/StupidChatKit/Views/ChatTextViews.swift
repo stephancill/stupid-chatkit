@@ -36,15 +36,16 @@ final class ChatLinkTapGesture: UITapGestureRecognizer {
 /// On a Mac, keys reach the text view as inserted text rather than presses, so Return arrives as a newline.
 /// Escape runs `onEscape` (leaving the chat), ahead of the text view's own handling, unless it is cancelling a
 /// composition. Up in an empty composer runs `onEditLast` (editing the user's last message) while `canEditLast`.
-/// Pasting an image hands it to `onPasteImage` (staging it as an attachment) while `canPasteImage`.
+/// Pasting files (images included) hands those `isPastedFile` accepts to `onPasteFiles`, which stages them as
+/// attachments; anything else pastes as text.
 final class ChatComposerTextView: UITextView {
     var onReturn: () -> Void = {}
     var onEscape: () -> Void = {}
     /// Up in an empty composer edits the user's last message while `canEditLast`.
     var canEditLast: () -> Bool = { false }
     var onEditLast: () -> Void = {}
-    var canPasteImage: () -> Bool = { false }
-    var onPasteImage: (NSItemProvider) -> Void = { _ in }
+    var isPastedFile: (NSItemProvider) -> Bool = { _ in false }
+    var onPasteFiles: ([NSItemProvider]) -> Void = { _ in }
     private let isOnMac = ProcessInfo.processInfo.isiOSAppOnMac
 
     override var keyCommands: [UIKeyCommand]? {
@@ -76,22 +77,19 @@ final class ChatComposerTextView: UITextView {
     }
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-        if action == #selector(paste(_:)), UIPasteboard.general.hasImages, canPasteImage() {
+        if action == #selector(paste(_:)), UIPasteboard.general.itemProviders.contains(where: isPastedFile) {
             return true
         }
         return super.canPerformAction(action, withSender: sender)
     }
 
     override func paste(_ sender: Any?) {
-        guard UIPasteboard.general.hasImages, canPasteImage(),
-              let provider = UIPasteboard.general.itemProviders.first(where: {
-                  $0.hasItemConformingToTypeIdentifier(UTType.image.identifier)
-              })
-        else {
+        let files = UIPasteboard.general.itemProviders.filter(isPastedFile)
+        guard !files.isEmpty else {
             super.paste(sender)
             return
         }
-        onPasteImage(provider)
+        onPasteFiles(files)
     }
 
     override func insertText(_ text: String) {
