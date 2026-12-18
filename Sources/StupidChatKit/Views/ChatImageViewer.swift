@@ -2,7 +2,8 @@ import Photos
 import UIKit
 
 /// Full-screen viewer for an image in a chat: pinch or double-tap to zoom, swipe up or down to dismiss,
-/// tap to show or hide the buttons, and save the original file to Photos.
+/// tap to show or hide the buttons, and save the original file to Photos. With `onAttach`, Edit opens the image in
+/// the editor and attaches what comes back.
 final class ChatImageViewerController: UIViewController, UIScrollViewDelegate, UIGestureRecognizerDelegate {
     private let url: URL
     private let alt: String?
@@ -12,6 +13,8 @@ final class ChatImageViewerController: UIViewController, UIScrollViewDelegate, U
     private let spinner = UIActivityIndicatorView(style: .large)
     private let closeButton = UIButton(type: .system)
     private let saveButton = UIButton(type: .system)
+    private let editButton = UIButton(type: .system)
+    private let onAttach: ((UIImage) -> Void)?
     private var chromeHidden = false
     private var loadTask: Task<Void, Never>?
     /// The image passed in is a smaller version shown until `url` loads, such as a profile photo's thumbnail.
@@ -21,8 +24,9 @@ final class ChatImageViewerController: UIViewController, UIScrollViewDelegate, U
     private static let dismissDistance: CGFloat = 120
     private static let dismissVelocity: CGFloat = 800
 
-    init(url: URL, image: UIImage?, alt: String?, imageIsPreview: Bool = false) {
+    init(url: URL, image: UIImage?, alt: String?, imageIsPreview: Bool = false, onAttach: ((UIImage) -> Void)? = nil) {
         self.url = url
+        self.onAttach = onAttach
         self.alt = alt
         self.imageIsPreview = imageIsPreview
         super.init(nibName: nil, bundle: nil)
@@ -83,6 +87,14 @@ final class ChatImageViewerController: UIViewController, UIScrollViewDelegate, U
             saveButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
             saveButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
         ])
+        if onAttach != nil {
+            configure(editButton, systemImage: "pencil.tip.crop.circle", label: "Edit", action: #selector(edit))
+            NSLayoutConstraint.activate([
+                editButton.trailingAnchor.constraint(equalTo: saveButton.leadingAnchor, constant: -12),
+                editButton.topAnchor.constraint(equalTo: saveButton.topAnchor),
+            ])
+            updateEditButton()
+        }
 
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(toggleZoom(_:)))
         doubleTap.numberOfTapsRequired = 2
@@ -126,16 +138,36 @@ final class ChatImageViewerController: UIViewController, UIScrollViewDelegate, U
     private func loadImage() {
         if let cached = ChatMediaImageCache.shared.image(for: url) {
             imageView.image = cached
+            updateEditButton()
             return
         }
         spinner.startAnimating()
+        updateEditButton()
         loadTask = Task { [weak self, url] in
             let image = await ChatMediaImageCache.shared.load(url)
             guard let self, !Task.isCancelled else { return }
             spinner.stopAnimating()
+            updateEditButton()
             guard let image else { return }
             imageView.image = image
+            updateEditButton()
         }
+    }
+
+    // MARK: Edit
+
+    /// Editing waits for the full image, not a preview of it.
+    private func updateEditButton() {
+        editButton.isEnabled = imageView.image != nil && (!imageIsPreview || !spinner.isAnimating)
+    }
+
+    @objc private func edit() {
+        guard let image = imageView.image, let onAttach else { return }
+        let editor = ChatImageEditor(image: image, doneTitle: "Attach", returnsUnchanged: true) { [weak self] edited in
+            guard let self else { return onAttach(edited) }
+            dismiss(animated: true) { onAttach(edited) }
+        }
+        present(editor.wrapped(), animated: true)
     }
 
     // MARK: Zoom
@@ -173,6 +205,7 @@ final class ChatImageViewerController: UIViewController, UIScrollViewDelegate, U
         UIView.animate(withDuration: 0.2) {
             self.closeButton.alpha = hidden ? 0 : 1
             self.saveButton.alpha = hidden ? 0 : 1
+            self.editButton.alpha = hidden ? 0 : 1
             self.setNeedsStatusBarAppearanceUpdate()
         }
     }
@@ -196,6 +229,7 @@ final class ChatImageViewerController: UIViewController, UIScrollViewDelegate, U
         case .began:
             closeButton.alpha = 0
             saveButton.alpha = 0
+            editButton.alpha = 0
         case .changed:
             imageView.transform = CGAffineTransform(translationX: 0, y: translation)
             backdrop.alpha = 1 - min(abs(translation) / (view.bounds.height / 2), 1) * 0.8
@@ -216,6 +250,7 @@ final class ChatImageViewerController: UIViewController, UIScrollViewDelegate, U
                     self.backdrop.alpha = 1
                     self.closeButton.alpha = self.chromeHidden ? 0 : 1
                     self.saveButton.alpha = self.chromeHidden ? 0 : 1
+                    self.editButton.alpha = self.chromeHidden ? 0 : 1
                 }
             }
         default:

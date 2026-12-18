@@ -1470,11 +1470,15 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
         let picker = ChatMediaPicker(limit: room, videos: viewModel.attachesVideos) { [weak self] choice in
             guard let self else { return }
             switch choice {
-            case let .assets(assets):
+            case let .assets(assets, edits):
                 Task { @MainActor [weak self] in
                     var loaded: [ChatAttachment] = []
                     for asset in assets {
-                        if let attachment = await ChatMediaPicker.attachment(for: asset) { loaded.append(attachment) }
+                        if let edited = edits[asset.localIdentifier] {
+                            if let attachment = ChatMediaPicker.attachment(edited: edited, from: asset) { loaded.append(attachment) }
+                        } else if let attachment = await ChatMediaPicker.attachment(for: asset) {
+                            loaded.append(attachment)
+                        }
                     }
                     self?.stage(loaded)
                 }
@@ -1879,7 +1883,7 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
                 thumbnail.isAccessibilityElement = true
                 thumbnail.accessibilityLabel = "Attached Image"
                 thumbnail.accessibilityTraits = [.image, .button]
-                thumbnail.addGestureRecognizer(ChatActionTapGesture { [weak self] in self?.showStagedImage(attachment, image: image) })
+                thumbnail.addGestureRecognizer(ChatActionTapGesture { [weak self] in self?.openStagedImage(at: index, attachment: attachment, image: image) })
                 thumbnail.widthAnchor.constraint(equalToConstant: 52).isActive = true
                 content = thumbnail
             } else if ChatVideoFiles.isVideo(attachment) {
@@ -1986,6 +1990,29 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
     }
 
     /// Shows a staged image full screen, from a temporary copy since the viewer reads (and saves) a file.
+    /// A staged photo opens in the editor, and the edited photo takes its place. A GIF opens full screen, since
+    /// editing would stop it moving.
+    private func openStagedImage(at index: Int, attachment: ChatAttachment, image: UIImage) {
+        guard attachment.mimeType != "image/gif" else { return showStagedImage(attachment, image: image) }
+        let editor = ChatImageEditor(image: image) { [weak self] edited in
+            guard let self, viewModel.attachments.indices.contains(index), viewModel.attachments[index] == attachment,
+                  let data = ChatImageEncoding.jpeg(from: edited) else { return }
+            let name = (attachment.filename as NSString).deletingPathExtension
+            viewModel.attachments[index] = ChatAttachment(data: data, mimeType: "image/jpeg", filename: "\(name).jpg", isImage: true)
+        }
+        present(editor.wrapped(), animated: true)
+    }
+
+    /// While the composer has room for another file, a chat's image can be edited and attached from the viewer.
+    private func attachEditedImage(named url: URL) -> ((UIImage) -> Void)? {
+        guard canAttach, editingMessage == nil, attachments.count < ChatViewModel.maxAttachments else { return nil }
+        let name = (url.lastPathComponent as NSString).deletingPathExtension
+        return { [weak self] image in
+            guard let self, let data = ChatImageEncoding.jpeg(from: image) else { return }
+            stage([ChatAttachment(data: data, mimeType: "image/jpeg", filename: "\(name.isEmpty ? "image" : name).jpg", isImage: true)])
+        }
+    }
+
     private func showStagedImage(_ attachment: ChatAttachment, image: UIImage) {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(attachment.filename)
         do {
@@ -3401,7 +3428,7 @@ extension ChatViewController: ChatListViewDelegate {
                 showProfile: { [weak self] in self?.showProfile(message.sender) },
                 showImage: { [weak self] url, alt, image in
                     guard let self, !openInAppViewer(url, of: id) else { return }
-                    present(ChatImageViewerController(url: url, image: image, alt: alt), animated: true)
+                    present(ChatImageViewerController(url: url, image: image, alt: alt, onAttach: attachEditedImage(named: url)), animated: true)
                 },
                 playVideo: { [weak self] url in
                     guard let self, !openInAppViewer(url, of: id) else { return }

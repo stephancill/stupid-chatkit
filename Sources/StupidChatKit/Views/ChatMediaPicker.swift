@@ -5,7 +5,8 @@ import UniformTypeIdentifiers
 /// The composer's attachment sheet: a strip of the user's recent photos (and videos, for `ChatVideoSending`) to pick
 /// from in order, the camera and Files
 /// below it, and the whole library from the top bar. The sheet opens as tall as what it shows; pulled up to full
-/// height, the strip becomes a grid of the recent photos, keeping what's picked.
+/// height, the strip becomes a grid of the recent photos, keeping what's picked. Tapping a picked photo opens it in
+/// the editor; its numbered circle unpicks it.
 final class ChatMediaPicker: UIViewController, UICollectionViewDataSource, UICollectionViewDelegate,
     UICollectionViewDataSourcePrefetching, PHPhotoLibraryChangeObserver, UISheetPresentationControllerDelegate
 {
@@ -24,7 +25,8 @@ final class ChatMediaPicker: UIViewController, UICollectionViewDataSource, UICol
     }
 
     enum Choice {
-        case assets([PHAsset])
+        /// The picked assets in order, with the photos edited before adding, by asset identifier.
+        case assets([PHAsset], edits: [String: UIImage])
         case library
         case files
         case camera
@@ -40,6 +42,8 @@ final class ChatMediaPicker: UIViewController, UICollectionViewDataSource, UICol
     private var fetchGeneration = 0
     /// Picked assets' local identifiers, in the order they were picked.
     private var picked: [String] = []
+    /// Photos edited in the picker, by local identifier; they replace the asset when added.
+    private var edits: [String: UIImage] = [:]
     private let imageManager = PHCachingImageManager()
     private var collectionView: UICollectionView!
     private var actions: [Action] = []
@@ -145,7 +149,7 @@ final class ChatMediaPicker: UIViewController, UICollectionViewDataSource, UICol
     private func add() {
         guard let assets else { return }
         let byId = Dictionary(uniqueKeysWithValues: (0 ..< assets.count).map { (assets[$0].localIdentifier, assets[$0]) })
-        choose(.assets(picked.compactMap { byId[$0] }))
+        choose(.assets(picked.compactMap { byId[$0] }, edits: edits.filter { picked.contains($0.key) }))
     }
 
     /// With nothing picked the top bar offers the whole library; once something is, it adds what's picked.
@@ -316,6 +320,14 @@ final class ChatMediaPicker: UIViewController, UICollectionViewDataSource, UICol
         cell.contentView.layer.cornerRadius = expanded ? 0 : 12
         cell.order = picked.firstIndex(of: asset.localIdentifier).map { $0 + 1 }
         cell.duration = asset.mediaType == .video ? ChatVideoFiles.duration(asset.duration) : nil
+        cell.onBadgeTap = { [weak self, weak collectionView, weak cell] in
+            guard let self, let collectionView, let cell, let indexPath = collectionView.indexPath(for: cell) else { return }
+            toggle(indexPath)
+        }
+        if let edited = edits[asset.localIdentifier] {
+            cell.imageView.image = edited
+            return cell
+        }
         let options = PHImageRequestOptions()
         options.deliveryMode = .opportunistic
         options.isNetworkAccessAllowed = true
@@ -334,7 +346,11 @@ final class ChatMediaPicker: UIViewController, UICollectionViewDataSource, UICol
     func collectionView(_ collectionView: UICollectionView, shouldSelectItemAt indexPath: IndexPath) -> Bool {
         switch sections[indexPath.section] {
         case .recents:
-            toggle(indexPath)
+            if let asset = assets?[indexPath.item], picked.contains(asset.localIdentifier), Self.isEditable(asset) {
+                edit(asset)
+            } else {
+                toggle(indexPath)
+            }
             return false
         case .access:
             if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
@@ -363,7 +379,46 @@ final class ChatMediaPicker: UIViewController, UICollectionViewDataSource, UICol
         }
     }
 
+    // MARK: - Editing
+
+    /// Photos other than GIFs, which editing would stop moving.
+    private static func isEditable(_ asset: PHAsset) -> Bool {
+        asset.mediaType == .image && PHAssetResource.assetResources(for: asset).first?.uniformTypeIdentifier != UTType.gif.identifier
+    }
+
+    /// Opens a picked photo in the editor, starting from any earlier edit.
+    private func edit(_ asset: PHAsset) {
+        let id = asset.localIdentifier
+        Task { @MainActor [weak self] in
+            let image: UIImage?
+            if let edited = self?.edits[id] {
+                image = edited
+            } else {
+                guard let attachment = await Self.attachment(for: asset) else {
+                    UINotificationFeedbackGenerator().notificationOccurred(.warning)
+                    return
+                }
+                image = UIImage(data: attachment.data)
+            }
+            guard let self, let image else { return }
+            let editor = ChatImageEditor(image: image) { [weak self] edited in
+                guard let self else { return }
+                edits[id] = edited
+                for case let cell as ChatMediaPickerCell in collectionView.visibleCells where cell.assetId == id {
+                    cell.imageView.image = edited
+                }
+            }
+            present(editor.wrapped(), animated: true)
+        }
+    }
+
     // MARK: - Loading picked photos
+
+    /// A photo edited in the picker as the composer stages it, named after the asset it came from.
+    static func attachment(edited: UIImage, from asset: PHAsset) -> ChatAttachment? {
+        let baseName = PHAssetResource.assetResources(for: asset).first.map { ($0.originalFilename as NSString).deletingPathExtension } ?? "photo"
+        return ChatImageEncoding.jpeg(from: edited).map { .init(data: $0, mimeType: "image/jpeg", filename: "\(baseName).jpg", isImage: true) }
+    }
 
     /// The picked photo as the composer stages it: GIFs as they are, so they stay animated; anything else as JPEG.
     /// A video as it is.
@@ -394,6 +449,8 @@ private final class ChatMediaPickerCell: UICollectionViewCell {
 
     let imageView = UIImageView()
     var assetId: String?
+    /// Tapping the circle picks or unpicks the photo, whichever it is.
+    var onBadgeTap: (() -> Void)?
     var order: Int? {
         didSet { updateBadge() }
     }
@@ -445,6 +502,17 @@ private final class ChatMediaPickerCell: UICollectionViewCell {
             badge.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 6),
             badge.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -6),
         ])
+        let badgeTarget = UIButton(type: .custom)
+        badgeTarget.translatesAutoresizingMaskIntoConstraints = false
+        badgeTarget.isAccessibilityElement = false
+        badgeTarget.addAction(UIAction { [weak self] _ in self?.onBadgeTap?() }, for: .primaryActionTriggered)
+        contentView.addSubview(badgeTarget)
+        NSLayoutConstraint.activate([
+            badgeTarget.widthAnchor.constraint(equalToConstant: 44),
+            badgeTarget.heightAnchor.constraint(equalToConstant: 44),
+            badgeTarget.topAnchor.constraint(equalTo: contentView.topAnchor),
+            badgeTarget.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+        ])
         durationLabel.translatesAutoresizingMaskIntoConstraints = false
         durationLabel.font = .systemFont(ofSize: 12, weight: .semibold)
         durationLabel.textColor = .white
@@ -474,6 +542,7 @@ private final class ChatMediaPickerCell: UICollectionViewCell {
         assetId = nil
         order = nil
         duration = nil
+        onBadgeTap = nil
     }
 
     private func updateBadge() {
@@ -482,6 +551,11 @@ private final class ChatMediaPickerCell: UICollectionViewCell {
         dim.isHidden = order == nil
         accessibilityLabel = duration.map { "Video, \($0)" } ?? "Photo"
         accessibilityValue = order.map { "Selected, \($0)" }
+        accessibilityHint = order != nil && duration == nil ? "Opens the editor" : nil
+        accessibilityCustomActions = order == nil ? [] : [UIAccessibilityCustomAction(name: "Deselect") { [weak self] _ in
+            self?.onBadgeTap?()
+            return true
+        }]
         accessibilityTraits = order == nil ? .button : [.button, .selected]
     }
 
