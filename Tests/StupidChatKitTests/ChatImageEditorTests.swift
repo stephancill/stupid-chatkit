@@ -34,6 +34,29 @@ final class ChatImageEditorTests: XCTestCase {
         )
     }
 
+    func testPinchingZoomsAboutThePinch() {
+        let base = CGRect(x: 0, y: 0, width: 100, height: 100)
+        let frame = ChatImageEditor.zoomed(base, base: base, by: 2, from: CGPoint(x: 50, y: 50), to: CGPoint(x: 50, y: 50), keeping: base)
+        XCTAssertEqual(frame, CGRect(x: -50, y: -50, width: 200, height: 200))
+    }
+
+    func testZoomStaysBetweenTheCropAndEightTimes() {
+        let base = CGRect(x: 0, y: 0, width: 100, height: 100)
+        let crop = CGRect(x: 0, y: 0, width: 150, height: 50)
+        let start = CGRect(x: 0, y: 0, width: 200, height: 200)
+        // Pinching out can't shrink the photo past covering the crop.
+        XCTAssertEqual(ChatImageEditor.zoomed(start, base: base, by: 0.1, from: .zero, to: .zero, keeping: crop).width, 150)
+        XCTAssertEqual(ChatImageEditor.zoomed(start, base: base, by: 100, from: .zero, to: .zero, keeping: crop).width, 800)
+    }
+
+    func testMovedPhotoStillCoversTheCrop() {
+        let crop = CGRect(x: 20, y: 20, width: 50, height: 50)
+        XCTAssertEqual(
+            ChatImageEditor.clamped(CGRect(x: 40, y: -200, width: 200, height: 200), covering: crop),
+            CGRect(x: 20, y: -130, width: 200, height: 200),
+        )
+    }
+
     func testUprightUsesOnePointPerPixel() {
         let format = UIGraphicsImageRendererFormat()
         format.scale = 3

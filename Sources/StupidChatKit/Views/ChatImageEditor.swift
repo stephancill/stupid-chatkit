@@ -2,7 +2,9 @@ import AVFoundation
 import PencilKit
 import UIKit
 
-/// Edits a staged photo before it's sent: drawing on it with PencilKit's tools, and cropping and rotating it.
+/// Edits a staged photo before it's sent: drawing on it with PencilKit's tools, and cropping and rotating it. While
+/// cropping, pinching zooms the photo under the crop and dragging inside the crop moves it. While drawing, pinching
+/// zooms the photo and the strokes together and two fingers move around, so strokes can be precise.
 /// Done hands back the edited photo (only if it changed, unless `returnsUnchanged`); leaving with changes asks before
 /// discarding them.
 final class ChatImageEditor: UIViewController, PKCanvasViewDelegate, PKToolPickerObserver {
@@ -22,11 +24,22 @@ final class ChatImageEditor: UIViewController, PKCanvasViewDelegate, PKToolPicke
     private var edited = false
 
     private let imageView = UIImageView()
+    /// Clips the photo to the space between the bars when it's zoomed past them.
+    private let stage = UIView()
     private let canvas = PKCanvasView()
+    /// The photo inside the canvas while drawing, so it zooms with the strokes.
+    private let backdrop = UIImageView()
     private let toolPicker = PKToolPicker()
     private let cropOverlay = ChatCropOverlay()
     /// The image's frame on screen, which the canvas and the crop overlay follow.
     private var imageFrame: CGRect = .zero
+    /// The space between the bars that the photo fits in.
+    private var area: CGRect = .zero
+    /// The photo's frame on screen while cropping, larger than `imageFrame` when zoomed in.
+    private var zoomedFrame: CGRect = .zero
+    private var pinchStart: (frame: CGRect, centroid: CGPoint)?
+    /// Where a drag inside the crop started; a pinch ends it, so the photo doesn't jump when a finger lifts.
+    private var moveStart: CGRect?
 
     private lazy var undoItem = UIBarButtonItem(image: UIImage(systemName: "arrow.uturn.backward"), primaryAction: UIAction { [weak self] _ in
         self?.canvas.undoManager?.undo()
@@ -70,16 +83,25 @@ final class ChatImageEditor: UIViewController, PKCanvasViewDelegate, PKToolPicke
         imageView.contentMode = .scaleToFill
         imageView.isAccessibilityElement = true
         imageView.accessibilityLabel = "Photo"
-        view.addSubview(imageView)
+        stage.clipsToBounds = true
+        stage.addSubview(imageView)
+        view.addSubview(stage)
 
         canvas.backgroundColor = .clear
         canvas.isOpaque = false
         canvas.drawingPolicy = .anyInput
         // Ink keeps the color it was drawn in rather than adapting to dark mode.
         canvas.overrideUserInterfaceStyle = .light
-        canvas.isScrollEnabled = false
         canvas.delegate = self
         canvas.isUserInteractionEnabled = false
+        canvas.minimumZoomScale = 1
+        canvas.maximumZoomScale = 6
+        canvas.showsVerticalScrollIndicator = false
+        canvas.showsHorizontalScrollIndicator = false
+        canvas.contentInsetAdjustmentBehavior = .never
+        backdrop.contentMode = .scaleToFill
+        backdrop.isHidden = true
+        canvas.insertSubview(backdrop, at: 0)
         view.addSubview(canvas)
 
         toolPicker.colorUserInterfaceStyle = .light
@@ -89,6 +111,8 @@ final class ChatImageEditor: UIViewController, PKCanvasViewDelegate, PKToolPicke
         toolPicker.addObserver(self)
 
         cropOverlay.isHidden = true
+        cropOverlay.onMovePhoto = { [weak self] translation, state in self?.movePhoto(by: translation, state: state) }
+        cropOverlay.addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinch)))
         view.addSubview(cropOverlay)
 
         apply(.viewing)
@@ -105,7 +129,7 @@ final class ChatImageEditor: UIViewController, PKCanvasViewDelegate, PKToolPicke
         if case .drawing = mode {
             bottom = max(bottom, view.bounds.maxY - toolPicker.frameObscured(in: view).minY)
         }
-        let area = CGRect(
+        area = CGRect(
             x: 12,
             y: view.safeAreaInsets.top + 12,
             width: view.bounds.width - 24,
@@ -113,14 +137,18 @@ final class ChatImageEditor: UIViewController, PKCanvasViewDelegate, PKToolPicke
         )
         guard area.width > 0, area.height > 0, image.size.width > 0 else { return }
         let frame = AVMakeRect(aspectRatio: image.size, insideRect: area).integral
-        guard frame != imageFrame else { return }
+        stage.frame = area
+        guard frame != imageFrame else { return place(zoomedFrame) }
         let old = imageFrame
         imageFrame = frame
-        imageView.frame = frame
+        zoomedFrame = frame
+        place(frame)
+        canvas.setZoomScale(1, animated: false)
         if old.width > 0, !canvas.drawing.strokes.isEmpty {
             canvas.drawing = canvas.drawing.transformed(using: CGAffineTransform(scaleX: frame.width / old.width, y: frame.height / old.height))
         }
         canvas.frame = frame
+        updateCanvasZoom()
         cropOverlay.frame = view.bounds
         if case .cropping = mode {
             cropOverlay.reset(to: frame)
@@ -133,6 +161,8 @@ final class ChatImageEditor: UIViewController, PKCanvasViewDelegate, PKToolPicke
         self.mode = mode
         switch mode {
         case .viewing:
+            resetZoom()
+            stopDrawingZoom()
             navigationItem.leftBarButtonItems = [UIBarButtonItem(systemItem: .cancel, primaryAction: UIAction { [weak self] _ in self?.cancel() })]
             let finish = UIAction { [weak self] _ in self?.finish() }
             navigationItem.rightBarButtonItem = prominent(doneTitle.map { UIBarButtonItem(title: $0, primaryAction: finish) } ?? UIBarButtonItem(systemItem: .done, primaryAction: finish))
@@ -155,6 +185,9 @@ final class ChatImageEditor: UIViewController, PKCanvasViewDelegate, PKToolPicke
             }))
             navigationController?.setToolbarHidden(true, animated: true)
             canvas.isUserInteractionEnabled = true
+            backdrop.image = image
+            backdrop.isHidden = false
+            stage.isHidden = true
             toolPicker.setVisible(true, forFirstResponder: canvas)
             canvas.becomeFirstResponder()
             updateDrawingItems()
@@ -167,12 +200,15 @@ final class ChatImageEditor: UIViewController, PKCanvasViewDelegate, PKToolPicke
                 .flexibleSpace(),
                 UIBarButtonItem(title: "Reset", primaryAction: UIAction { [weak self] _ in
                     guard let self else { return }
+                    resetZoom()
                     cropOverlay.reset(to: imageFrame)
                 }),
                 .flexibleSpace(),
             ]
             navigationController?.setToolbarHidden(false, animated: true)
             cropOverlay.isHidden = false
+            stopDrawingZoom()
+            resetZoom()
             cropOverlay.reset(to: imageFrame)
         }
         view.setNeedsLayout()
@@ -204,6 +240,24 @@ final class ChatImageEditor: UIViewController, PKCanvasViewDelegate, PKToolPicke
         clearItem.isEnabled = !canvas.drawing.strokes.isEmpty
     }
 
+    /// The canvas's content at its zoom, with the photo behind the strokes.
+    private func updateCanvasZoom() {
+        let size = CGSize(width: canvas.bounds.width * canvas.zoomScale, height: canvas.bounds.height * canvas.zoomScale)
+        canvas.contentSize = size
+        backdrop.frame = CGRect(origin: .zero, size: size)
+    }
+
+    private func stopDrawingZoom() {
+        canvas.setZoomScale(1, animated: false)
+        updateCanvasZoom()
+        backdrop.isHidden = true
+        stage.isHidden = false
+    }
+
+    func scrollViewDidZoom(_: UIScrollView) {
+        updateCanvasZoom()
+    }
+
     func canvasViewDrawingDidChange(_: PKCanvasView) {
         updateDrawingItems()
     }
@@ -214,11 +268,13 @@ final class ChatImageEditor: UIViewController, PKCanvasViewDelegate, PKToolPicke
 
     /// Draws the strokes into the photo, so cropping and rotating carry them along.
     private func flattenDrawing() {
-        guard !canvas.drawing.strokes.isEmpty, canvas.bounds.width > 0 else { return }
-        let scale = image.size.width / canvas.bounds.width
+        // The strokes are in the canvas's unzoomed coordinates.
+        let unzoomed = CGRect(origin: .zero, size: canvas.frame.size)
+        guard !canvas.drawing.strokes.isEmpty, unzoomed.width > 0 else { return }
+        let scale = image.size.width / unzoomed.width
         var ink = UIImage()
         UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
-            ink = canvas.drawing.image(from: canvas.bounds, scale: scale)
+            ink = canvas.drawing.image(from: unzoomed, scale: scale)
         }
         image = Self.render(size: image.size) { [image] _ in
             image.draw(at: .zero)
@@ -245,7 +301,7 @@ final class ChatImageEditor: UIViewController, PKCanvasViewDelegate, PKToolPicke
     }
 
     private func applyCrop() {
-        let pixels = Self.pixelRect(crop: cropOverlay.cropRect, imageFrame: imageFrame, imageSize: image.size)
+        let pixels = Self.pixelRect(crop: cropOverlay.cropRect, imageFrame: zoomedFrame, imageSize: image.size)
         if pixels != CGRect(origin: .zero, size: image.size), let cropped = image.cgImage?.cropping(to: pixels) {
             show(UIImage(cgImage: cropped))
             edited = true
@@ -257,7 +313,7 @@ final class ChatImageEditor: UIViewController, PKCanvasViewDelegate, PKToolPicke
     }
 
     private func rotate() {
-        let crop = Self.rotatedLeft(Self.unitRect(cropOverlay.cropRect, in: imageFrame))
+        let crop = Self.rotatedLeft(Self.unitRect(cropOverlay.cropRect, in: zoomedFrame))
         let size = CGSize(width: image.size.height, height: image.size.width)
         show(Self.render(size: size) { [image] context in
             context.cgContext.translateBy(x: 0, y: size.height)
@@ -270,6 +326,82 @@ final class ChatImageEditor: UIViewController, PKCanvasViewDelegate, PKToolPicke
             width: crop.width * imageFrame.width,
             height: crop.height * imageFrame.height,
         ), within: imageFrame)
+    }
+
+    // MARK: - Zooming the crop
+
+    /// Shows the photo at `frame`, in view coordinates, inside the clipping stage.
+    private func place(_ frame: CGRect) {
+        imageView.frame = frame.offsetBy(dx: -area.minX, dy: -area.minY)
+    }
+
+    private func resetZoom() {
+        zoomedFrame = imageFrame
+        place(imageFrame)
+    }
+
+    private func showZoom(_ frame: CGRect) {
+        zoomedFrame = frame
+        place(frame)
+        cropOverlay.set(crop: cropOverlay.cropRect, within: frame.intersection(area))
+    }
+
+    @objc private func pinch(_ gesture: UIPinchGestureRecognizer) {
+        guard case .cropping = mode else { return }
+        let centroid = gesture.location(in: view)
+        switch gesture.state {
+        case .began:
+            pinchStart = (zoomedFrame, centroid)
+            moveStart = nil
+        case .changed:
+            guard let start = pinchStart else { return }
+            showZoom(Self.zoomed(
+                start.frame,
+                base: imageFrame,
+                by: gesture.scale,
+                from: start.centroid,
+                to: centroid,
+                keeping: cropOverlay.cropRect,
+            ))
+        default:
+            pinchStart = nil
+        }
+    }
+
+    private func movePhoto(by translation: CGPoint, state: UIGestureRecognizer.State) {
+        switch state {
+        case .began:
+            moveStart = pinchStart == nil ? zoomedFrame : nil
+        case .changed:
+            guard let start = moveStart, pinchStart == nil else { return }
+            showZoom(Self.clamped(start.offsetBy(dx: translation.x, dy: translation.y), covering: cropOverlay.cropRect))
+        default:
+            moveStart = nil
+        }
+    }
+
+    /// The photo's frame after a pinch: scaled about the pinch from `start` (between its unzoomed size, or as much
+    /// as still covers the crop, and eight times that), following the pinch as it moves, and still covering the crop.
+    static func zoomed(_ start: CGRect, base: CGRect, by scale: CGFloat, from startCentroid: CGPoint, to centroid: CGPoint, keeping crop: CGRect) -> CGRect {
+        guard base.width > 0, base.height > 0, start.width > 0 else { return start }
+        let minimum = max(1, crop.width / base.width, crop.height / base.height)
+        let zoom = min(max(start.width / base.width * scale, minimum), 8)
+        let factor = zoom * base.width / start.width
+        let frame = CGRect(
+            x: centroid.x - (startCentroid.x - start.minX) * factor,
+            y: centroid.y - (startCentroid.y - start.minY) * factor,
+            width: base.width * zoom,
+            height: base.height * zoom,
+        )
+        return clamped(frame, covering: crop)
+    }
+
+    /// Moves the photo's frame as little as it takes to cover the crop.
+    static func clamped(_ frame: CGRect, covering crop: CGRect) -> CGRect {
+        var frame = frame
+        frame.origin.x = min(max(frame.minX, crop.maxX - frame.width), crop.minX)
+        frame.origin.y = min(max(frame.minY, crop.maxY - frame.height), crop.minY)
+        return frame
     }
 
     /// A rectangle on screen as fractions of the photo's frame.
@@ -349,9 +481,11 @@ final class ChatImageEditor: UIViewController, PKCanvasViewDelegate, PKToolPicke
 }
 
 /// The crop rectangle over the photo: everything outside it dimmed, a grid of thirds inside, and corners and edges
-/// to drag. Dragging inside moves it.
+/// to drag. Dragging inside moves the photo under it (`onMovePhoto`).
 final class ChatCropOverlay: UIView {
     private(set) var cropRect: CGRect = .zero
+    /// A drag inside the crop: its translation and state.
+    var onMovePhoto: ((CGPoint, UIGestureRecognizer.State) -> Void)?
     private var bounds_: CGRect = .zero
     private let dim = CAShapeLayer()
     private let border = CAShapeLayer()
@@ -386,7 +520,9 @@ final class ChatCropOverlay: UIView {
         corners.lineWidth = 3
         corners.fillColor = nil
         [dim, grid, border, corners].forEach(layer.addSublayer)
-        addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(pan)))
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(pan))
+        pan.maximumNumberOfTouches = 1
+        addGestureRecognizer(pan)
     }
 
     @available(*, unavailable)
@@ -422,13 +558,12 @@ final class ChatCropOverlay: UIView {
             if abs(point.y - cropRect.minY) < Self.reach { grab.insert(.top) }
             if abs(point.y - cropRect.maxY) < Self.reach { grab.insert(.bottom) }
             moving = grab.isEmpty && cropRect.contains(point)
+            if moving { onMovePhoto?(.zero, .began) }
         case .changed:
             let t = gesture.translation(in: self)
             if moving {
-                var rect = startRect.offsetBy(dx: t.x, dy: t.y)
-                rect.origin.x = min(max(rect.minX, bounds_.minX), bounds_.maxX - rect.width)
-                rect.origin.y = min(max(rect.minY, bounds_.minY), bounds_.maxY - rect.height)
-                cropRect = rect
+                onMovePhoto?(t, .changed)
+                return
             } else if !grab.isEmpty {
                 var minX = startRect.minX, maxX = startRect.maxX, minY = startRect.minY, maxY = startRect.maxY
                 let side = Self.minimumSide
@@ -440,6 +575,7 @@ final class ChatCropOverlay: UIView {
             }
             redraw()
         default:
+            if moving { onMovePhoto?(.zero, gesture.state) }
             grab = []
             moving = false
         }
