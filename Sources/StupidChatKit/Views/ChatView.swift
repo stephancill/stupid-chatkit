@@ -46,7 +46,7 @@ public struct ChatView: View {
     /// Tapping runs `onTitleTap`; long-pressing searches the chat. The pill draws its own capsule, so the pointer's
     /// hover outline (on a Mac) is turned off.
     private var titlePill: some View {
-        ChatTitlePill(title: displayTitle, subtitle: displaySubtitle, network: viewModel.network, avatar: viewModel.titleAvatar)
+        BarWidthLimit { ChatTitlePill(title: displayTitle, subtitle: displaySubtitle, network: viewModel.network, avatar: viewModel.titleAvatar) }
             .contentShape(.capsule)
             .onTapGesture { onTitleTap?() }
             .onLongPressGesture(minimumDuration: 0.4) { viewModel.beginSearch() }
@@ -271,5 +271,45 @@ private struct ChatTitlePill: View {
         } else {
             content.background(.regularMaterial, in: Capsule())
         }
+    }
+}
+
+/// Keeps the title pill within the width the navigation bar gives it. The bar sometimes sizes its principal item
+/// with no width proposed, and the pill then answers with its whole title's width; when that pass lands last, the pill
+/// stays that wide and runs under the buttons beside it. This remembers the width the bar last held the pill
+/// to and answers an open proposal within it, so the pill truncates there too.
+private struct BarWidthLimit: Layout {
+    struct Cache {
+        var limit: CGFloat?
+    }
+
+    func makeCache(subviews _: Subviews) -> Cache {
+        Cache()
+    }
+
+    /// Kept across title changes: the bar's room doesn't depend on the title.
+    func updateCache(_: inout Cache, subviews _: Subviews) {}
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout Cache) -> CGSize {
+        guard let pill = subviews.first else { return .zero }
+        let ideal = pill.sizeThatFits(.unspecified)
+        guard let width = proposal.width, width.isFinite else {
+            guard let limit = cache.limit, ideal.width > limit else { return pill.sizeThatFits(proposal) }
+            return pill.sizeThatFits(ProposedViewSize(width: limit, height: proposal.height))
+        }
+        // A width short of the pill's own is the bar holding it to the room it has; a wider one is room it offers.
+        // Zero is the bar measuring the smallest size.
+        if width > 0 {
+            if width < ideal.width {
+                cache.limit = width
+            } else if let limit = cache.limit, width > limit {
+                cache.limit = width
+            }
+        }
+        return pill.sizeThatFits(proposal)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal _: ProposedViewSize, subviews: Subviews, cache _: inout Cache) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
     }
 }

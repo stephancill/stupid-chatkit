@@ -60,6 +60,10 @@ Chat is one framework with an adapter per chat network (in stupid social: Apron,
 **Rules:** shared code never names a network or casts to one; a network-specific need becomes an optional capability any network could use; every declared capability is implemented (no silent no-ops); adapters are tested against recorded pages without the UI.
 - **An app's bar at the bottom.** The chat screen is full-bleed (the list scrolls under the bar and the home indicator and insets itself from the safe area), so a bar an app adds over every screen with SwiftUI's `safeAreaInset`, such as a minimized browser or a mini player, doesn't reach it, and the composer sat under the bar. The app sets `chatBottomInset` to the bar's height beside the inset; the chat adds it to its controller's bottom safe area, which the composer follows through the keyboard layout guide and the list through its insets. With the keyboard up the composer sits on the keyboard as before, over the bar.
 
+## Title
+
+The chat's title and subtitle sit in a floating glass pill in the navigation bar's principal place, leading with the chat's picture. The bar sometimes measures that item with no width proposed and keeps the answer, so the pill (`BarWidthLimit`) remembers the width the bar last held it to and answers an open proposal within it: a long title always truncates in the room between the bar's buttons instead of running under them.
+
 ## Message list
 
 The messages are drawn by `ChatListView`, built the way Telegram builds its chat history (its list engine, as described in its source, not its code), in place of a collection view with self-sizing cells, whose estimated heights meant every move to the bottom or the divider was made, measured and corrected.
