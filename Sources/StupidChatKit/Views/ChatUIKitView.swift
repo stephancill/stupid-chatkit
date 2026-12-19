@@ -470,8 +470,9 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
         NotificationCenter.default.addObserver(self, selector: #selector(keyboardWillChangeFrame(_:)), name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
 
         var voiceConfiguration = UIButton.Configuration.plain()
-        // The microphone is a tall symbol: smaller, it stands as high as the smiley beside it.
-        voiceConfiguration.image = UIImage(systemName: "mic", withConfiguration: UIImage.SymbolConfiguration(pointSize: 17))
+        // The microphone is a tall symbol: smaller, it stands as high as the smiley beside it, and medium weight
+        // draws its lines as thick as the smiley's at 20pt.
+        voiceConfiguration.image = UIImage(systemName: "mic", withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .medium))
         voiceConfiguration.baseForegroundColor = .secondaryLabel
         voiceConfiguration.contentInsets = stickerConfiguration.contentInsets
         voiceButton.configuration = voiceConfiguration
