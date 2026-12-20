@@ -2516,8 +2516,8 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
         var menu = ChatMessageMenu()
         if viewModel.canReact, !message.isDeleted {
             let mine = Set(viewModel.yourEmojis(on: id))
-            // A row of small elements holds four, so three reactions leave room for More Reactions.
-            menu.reactions = viewModel.menuReactions.prefix(3).map { emoji in
+            // A row of small elements holds four, so three reactions leave room for More Reactions; recent ones first.
+            menu.reactions = viewModel.menuReactions(recent: recentReactions.keys).prefix(3).map { emoji in
                 ChatMessageMenu.Action(title: emoji, isOn: mine.contains(emoji)) { [weak self] in self?.toggleReaction(emoji, on: id) }
             }
             menu.reactions.append(ChatMessageMenu.Action(title: "More Reactions", image: UIImage(systemName: "face.smiling"), expandsReactions: true) { [weak self] in

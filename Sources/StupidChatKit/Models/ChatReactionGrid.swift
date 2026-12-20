@@ -149,7 +149,7 @@ public enum ChatReactionGrid {
 
     /// Each as this chat offers it: a custom emoji it has, the network's spelling of a choice, or the catalog's
     /// spelling where it takes any emoji. Custom emoji from other chats and emoji it doesn't take are left out.
-    private static func recentItems(_ keys: [String], customEmojis: [String: ChatCustomEmoji], choices: [String]?) -> [Item] {
+    static func recentItems(_ keys: [String], customEmojis: [String: ChatCustomEmoji], choices: [String]?) -> [Item] {
         let items = keys.compactMap { key -> Item? in
             if let custom = customEmojis[key] {
                 return custom.isHidden ? nil : .custom(custom)

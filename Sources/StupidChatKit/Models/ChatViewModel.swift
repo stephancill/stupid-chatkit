@@ -759,6 +759,18 @@ public class ChatViewModel: ObservableObject {
         return (quick + choices).filter { seen.insert($0).inserted }
     }
 
+    /// The message menu's quick reactions: the user's recent reactions this chat takes, most recent first and
+    /// written as it writes them, then `menuReactions`. Custom emoji stay in the grid's Recently Used row.
+    func menuReactions(recent: [String]) -> [String] {
+        let recents = ChatReactionGrid.recentItems(recent, customEmojis: [:], choices: reactionChoices).compactMap { item -> String? in
+            if case let .emoji(emoji) = item { return emoji }
+            return nil
+        }
+        let bare = { (emoji: String) in emoji.replacingOccurrences(of: "\u{FE0F}", with: "") }
+        var seen = Set<String>()
+        return (recents + menuReactions).filter { seen.insert(bare($0)).inserted }
+    }
+
     public static let unreadBadgeCap = 50
 
     /// Messages the user sent that aren't in `history` yet, shown after it with a sending indicator.

@@ -24,6 +24,14 @@ final class ChatViewModelTests: XCTestCase {
         XCTAssertEqual(viewModel.menuReactions, ["👍", "❤", "🔥", "👎", "🥰"])
     }
 
+    func testMenuReactionsLeadWithRecentOnes() {
+        let viewModel = chat(restored: 0)
+        XCTAssertEqual(viewModel.menuReactions(recent: ["🎉", "❤", ":party:", "👍"]).prefix(4), ["🎉", "❤️", "👍", "😂"], "recent first in the catalog's spelling, custom emoji left out, then the quick ones without repeats")
+        viewModel.reactionChoices = ["❤", "👍", "👎", "🔥", "🥰"]
+        XCTAssertEqual(viewModel.menuReactions(recent: ["🎉", "🥰", "❤️"]).prefix(3), ["🥰", "❤", "👍"], "only what the network takes, as it writes it")
+        XCTAssertEqual(viewModel.menuReactions(recent: []), viewModel.menuReactions)
+    }
+
     func testRestoredMessagesShowAtOnceAndTheDividerFollowsHistory() {
         let viewModel = ReadPositionChat(readUpTo: 1)
         let sender = ChatUser(id: "ada", name: "Ada", avatarURL: nil)
