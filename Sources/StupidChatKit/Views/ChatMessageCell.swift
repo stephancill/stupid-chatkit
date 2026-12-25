@@ -343,6 +343,8 @@ final class ChatMessageCell: ChatListRowView, UIGestureRecognizerDelegate, UICon
     /// the first measurement too (see `bodyLabel.preferredMaxLayoutWidth`).
     private var postTextLabels: [(label: UILabel, inset: CGFloat)] = []
     private let embedsStack = UIStackView()
+    /// The rows of the activities shown, by the embed's index.
+    private var activityViews: [Int: ChatActivityView] = [:]
     /// Uploaded images, edge to edge at the bubble's top like Telegram, between the header and the caption.
     private let mediaStack = UIStackView()
     private let headerStack = UIStackView()
@@ -741,7 +743,13 @@ final class ChatMessageCell: ChatListRowView, UIGestureRecognizerDelegate, UICon
         previousImages = shownImages
         shownImages = [:]
         defer { previousImages = [:] }
-        embedsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        // Activities stay, for `activityView` to update in place.
+        activityViews = activityViews.filter { index, _ in
+            !layout.isSystem && !message.isDeleted && embeds.indices.contains(index) && Self.isActivity(embeds[index])
+        }
+        for view in embedsStack.arrangedSubviews where !activityViews.values.contains(where: { $0 === view }) {
+            view.removeFromSuperview()
+        }
         postTextLabels = []
         mediaStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
         configureButtons(layout.isSystem || message.isDeleted ? [] : message.buttons)
@@ -878,6 +886,10 @@ final class ChatMessageCell: ChatListRowView, UIGestureRecognizerDelegate, UICon
             image.layer.maskedCorners = corners
             image.clipsToBounds = !isSticker
         }
+        let activityWidth = Self.maxContentWidth(availableWidth: availableWidth, isOwn: layout.isOwn) + (isActivityRow ? 24 : 0)
+        for view in activityViews.values {
+            view.preferredLayoutWidth = activityWidth
+        }
         // The views above are rebuilt on every configure and start with a zero frame. A reconfigure inside an
         // animation, such as a reaction arriving, would grow them from the corner, so they take their frames first.
         UIView.performWithoutAnimation {
@@ -901,6 +913,9 @@ final class ChatMessageCell: ChatListRowView, UIGestureRecognizerDelegate, UICon
             bodyLabel.preferredMaxLayoutWidth = max(0, bubbleWidth.constant - 24)
             for (label, inset) in postTextLabels {
                 label.preferredMaxLayoutWidth = max(0, bubbleWidth.constant - 24 - inset)
+            }
+            for view in activityViews.values {
+                view.preferredLayoutWidth = max(0, bubbleWidth.constant - (isActivityRow ? 0 : 24))
             }
         }
         if isActivityRow {
@@ -1453,7 +1468,7 @@ final class ChatMessageCell: ChatListRowView, UIGestureRecognizerDelegate, UICon
         case let .post(post):
             return postCard(post, index: index)
         case let .activity(activity):
-            return activityView(activity, key: index, indent: 0)
+            return activityView(activity, index: index)
         case let .video(url, posterURL, aspectRatio, duration, isGIF):
             let video = ChatVideoView(url: url, duration: duration, isGIF: isGIF)
             Self.sizeAsMedia(video, aspectRatio: aspectRatio)
@@ -1611,118 +1626,15 @@ final class ChatMessageCell: ChatListRowView, UIGestureRecognizerDelegate, UICon
         CGFloat(min(max(aspectRatio(of: embed) ?? 4 / 3, 1), 2))
     }
 
-    private static let activityIconWidth: CGFloat = 20
-    private static let activityIconGap: CGFloat = 8
-
-    /// An activity as a plain row spanning the message: its symbol, its title on one line (glimmering while it runs), a
-    /// warning when it failed and a chevron when it opens. Open, a group lists its steps under it, indented past the
-    /// symbol, and a step shows its detail in a rounded box. `key` names its open state: the embed's index, and for a
-    /// step its group's key and position.
-    private func activityView(_ activity: ChatActivity, key: Int, indent: CGFloat) -> UIView {
-        let opens = activity.link == nil && (!activity.steps.isEmpty || activity.detail != nil)
-        let isExpanded = opens && actions.isEmbedExpanded(key)
-        let isGroupRow = indent == 0
-        let font = UIFont.preferredFont(forTextStyle: isGroupRow ? .subheadline : .footnote)
-        let symbolConfiguration = UIImage.SymbolConfiguration(font: font, scale: .medium)
-
-        let isRunning = activity.state == .running
-        let icon = UIImageView(image: UIImage(systemName: activity.systemImage, withConfiguration: symbolConfiguration))
-        // A running row is drawn in the label color under the glimmer's mask, which dims it between sweeps.
-        icon.tintColor = isRunning ? .label : .secondaryLabel
-        icon.contentMode = .center
-        icon.translatesAutoresizingMaskIntoConstraints = false
-        icon.widthAnchor.constraint(equalToConstant: Self.activityIconWidth).isActive = true
-
-        let title = UILabel()
-        title.font = font
-        title.adjustsFontForContentSizeCategory = true
-        title.textColor = isRunning ? .label : .secondaryLabel
-        title.text = activity.title
-        title.lineBreakMode = .byTruncatingTail
-        title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-
-        var headerViews: [UIView] = [icon, title]
-        if activity.state == .failed {
-            let warning = UIImageView(image: UIImage(systemName: "exclamationmark.triangle", withConfiguration: symbolConfiguration))
-            warning.tintColor = .secondaryLabel
-            warning.setContentCompressionResistancePriority(.required, for: .horizontal)
-            warning.setContentHuggingPriority(.required, for: .horizontal)
-            headerViews.append(warning)
-        }
-        if opens || activity.link != nil {
-            let chevron = UIImageView(image: UIImage(systemName: isExpanded ? "chevron.down" : "chevron.right", withConfiguration: UIImage.SymbolConfiguration(font: font, scale: .small)))
-            chevron.tintColor = .tertiaryLabel
-            chevron.setContentCompressionResistancePriority(.required, for: .horizontal)
-            chevron.setContentHuggingPriority(.required, for: .horizontal)
-            headerViews.append(chevron)
-        }
-        // Keeps the warning and chevron beside the title rather than at the row's end.
-        let filler = UIView()
-        filler.setContentHuggingPriority(.init(1), for: .horizontal)
-        filler.setContentCompressionResistancePriority(.init(1), for: .horizontal)
-        headerViews.append(filler)
-        let header = ChatGlimmerStackView(arrangedSubviews: headerViews)
-        header.isGlimmering = isRunning
-        header.axis = .horizontal
-        header.alignment = .center
-        header.spacing = 6
-        header.setCustomSpacing(Self.activityIconGap, after: icon)
-        header.isLayoutMarginsRelativeArrangement = true
-        header.directionalLayoutMargins = NSDirectionalEdgeInsets(top: isGroupRow ? 6 : 4, leading: 0, bottom: isGroupRow ? 6 : 4, trailing: 0)
-
-        header.isAccessibilityElement = true
-        header.accessibilityLabel = activity.title
-        header.accessibilityValue = switch activity.state {
-        case .running: "In progress"
-        case .failed: "Failed"
-        case .done: nil
-        }
-        if let link = activity.link {
-            header.accessibilityTraits = .button
-            header.addGestureRecognizer(ChatLinkTapGesture(link: link))
-        } else if opens {
-            header.accessibilityTraits = .button
-            header.accessibilityHint = isExpanded ? "Hides the details" : "Shows the details"
-            header.addGestureRecognizer(ChatActionTapGesture { [weak self] in self?.actions.toggleEmbed(key) })
-        }
-
-        let row = UIStackView(arrangedSubviews: [header])
-        row.axis = .vertical
-        row.alignment = .fill
-        guard isExpanded else { return row }
-
-        let stepIndent = indent + Self.activityIconWidth + Self.activityIconGap
-        if !activity.steps.isEmpty {
-            let steps = UIStackView(arrangedSubviews: activity.steps.enumerated().map { position, step in
-                activityView(step, key: (key + 1) * 10000 + position, indent: stepIndent)
-            })
-            steps.axis = .vertical
-            steps.alignment = .fill
-            steps.isLayoutMarginsRelativeArrangement = true
-            steps.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 0, leading: isGroupRow ? stepIndent : 0, bottom: 4, trailing: 0)
-            row.addArrangedSubview(steps)
-        } else if let detail = activity.detail {
-            let label = UILabel()
-            label.font = UIFont.preferredFont(forTextStyle: .footnote)
-            label.adjustsFontForContentSizeCategory = true
-            label.textColor = .label
-            label.numberOfLines = 0
-            label.text = detail
-            let box = UIStackView(arrangedSubviews: [label])
-            box.isLayoutMarginsRelativeArrangement = true
-            box.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 8, leading: 10, bottom: 8, trailing: 10)
-            box.backgroundColor = .tertiarySystemFill
-            box.layer.cornerRadius = 12
-            box.layer.cornerCurve = .continuous
-            let boxRow = UIStackView(arrangedSubviews: [box])
-            boxRow.isLayoutMarginsRelativeArrangement = true
-            boxRow.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 2, leading: isGroupRow ? stepIndent : 0, bottom: 6, trailing: 0)
-            row.addArrangedSubview(boxRow)
-            // The box starts past the row's symbol and pads its text by 10 on each side; `postTextLabels` insets are
-            // against the bubble's usual 24 points.
-            postTextLabels.append((label, (isGroupRow ? stepIndent : indent) + 20 - 24))
-        }
-        return row
+    /// The activity's row, kept across reconfigures so that only what changed is redrawn (`ChatActivityView`).
+    private func activityView(_ activity: ChatActivity, index: Int) -> UIView {
+        let view = activityViews[index] ?? ChatActivityView(actions: .init(
+            isExpanded: { [weak self] in self?.actions.isEmbedExpanded($0) ?? false },
+            toggle: { [weak self] in self?.actions.toggleEmbed($0) },
+        ))
+        activityViews[index] = view
+        view.update(activity, key: index)
+        return view
     }
 
     /// A message from elsewhere, drawn like a reply quote: who sent it where, then its text, three lines until
@@ -2293,65 +2205,5 @@ final class ChatMediaImageCache {
         }
         loading[url] = task
         return await task.value
-    }
-}
-
-/// A row that glimmers while its work runs: dimmed, with a band of full brightness sweeping across it every couple of
-/// seconds. With Reduce Motion it stays dimmed.
-final class ChatGlimmerStackView: UIStackView {
-    var isGlimmering = false {
-        didSet { updateGlimmer() }
-    }
-
-    private let gradient = CAGradientLayer()
-    private static let dim = UIColor.white.withAlphaComponent(0.4).cgColor
-    private static let bright = UIColor.white.cgColor
-
-    override func layoutSubviews() {
-        super.layoutSubviews()
-        guard isGlimmering else { return }
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        gradient.frame = glimmerFrame
-        CATransaction.commit()
-    }
-
-    /// Up to the end of the content, so the band crosses the text rather than the empty end of the row. The mask hides
-    /// what lies past it, which is only the row's filler.
-    private var glimmerFrame: CGRect {
-        let contentEnd = arrangedSubviews.filter { !$0.isHidden && $0.intrinsicContentSize.width != UIView.noIntrinsicMetric }
-            .map(\.frame.maxX).max() ?? bounds.width
-        return CGRect(x: 0, y: 0, width: min(bounds.width, contentEnd), height: bounds.height)
-    }
-
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        // Animations are removed while a view is off screen, such as a cell scrolled away.
-        updateGlimmer()
-    }
-
-    private func updateGlimmer() {
-        guard isGlimmering else {
-            layer.mask = nil
-            gradient.removeAllAnimations()
-            return
-        }
-        gradient.colors = [Self.dim, Self.bright, Self.dim]
-        gradient.startPoint = CGPoint(x: 0, y: 0.5)
-        gradient.endPoint = CGPoint(x: 1, y: 0.5)
-        gradient.locations = [-0.3, -0.15, 0]
-        gradient.frame = glimmerFrame
-        layer.mask = gradient
-        guard window != nil, !UIAccessibility.isReduceMotionEnabled, gradient.animation(forKey: "glimmer") == nil else { return }
-        let sweep = CABasicAnimation(keyPath: "locations")
-        sweep.fromValue = [-0.3, -0.15, 0]
-        sweep.toValue = [1, 1.15, 1.3]
-        sweep.duration = 1.1
-        sweep.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-        let cycle = CAAnimationGroup()
-        cycle.animations = [sweep]
-        cycle.duration = 2.2
-        cycle.repeatCount = .infinity
-        gradient.add(cycle, forKey: "glimmer")
     }
 }

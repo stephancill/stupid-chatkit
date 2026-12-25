@@ -222,4 +222,52 @@ final class ChatMessageCellTests: XCTestCase {
         let cell = ChatMessageCell(frame: CGRect(x: 0, y: 0, width: 390, height: 44))
         XCTAssertTrue(cell.gestureRecognizerShouldBegin(UIScrollView().panGestureRecognizer))
     }
+
+    private func configureSteps(_ cell: ChatMessageCell, _ steps: [ChatActivity], open: Set<Int>) {
+        var actions = ChatMessageCell.Actions()
+        actions.isEmbedExpanded = { open.contains($0) }
+        cell.configure(
+            message: ChatMessage(id: "steps", sender: ChatUser(id: "ada", name: "Ada", avatarURL: nil), timestamp: Date(), text: nil, isOwn: false),
+            layout: ChatBubbleLayout(isOwn: false, isSystem: false, showsName: false, showsAvatar: true, startsGroup: true),
+            reply: nil, avatarURL: nil, body: nil, embeds: [.activity(ChatActivity(title: "Working", systemImage: "list.bullet", steps: steps))],
+            reactions: [], actions: actions, availableWidth: 390,
+        )
+        cell.layoutIfNeeded()
+    }
+
+    private func activityViews(in view: UIView) -> [ChatActivityView] {
+        view.subviews.flatMap { ($0 as? ChatActivityView).map { [$0] } ?? activityViews(in: $0) }
+    }
+
+    /// A step added to an open group leaves the rows already there: rebuilding them all froze long groups.
+    func testAnotherStepKeepsTheOpenGroupsRows() throws {
+        let cell = ChatMessageCell(frame: CGRect(x: 0, y: 0, width: 390, height: 44))
+        let steps = (0 ..< 4).map { ChatActivity(title: "Step \($0)", systemImage: "brain", detail: "Detail \($0)") }
+        configureSteps(cell, Array(steps.prefix(3)), open: [0])
+        let group = try XCTUnwrap(activityViews(in: cell).first)
+        let rows = group.stepViews
+        XCTAssertEqual(rows.count, 3)
+        let height = fittedHeight(of: cell, width: 390)
+
+        configureSteps(cell, steps, open: [0])
+        XCTAssertTrue(activityViews(in: cell).first === group)
+        XCTAssertEqual(group.stepViews.count, 4)
+        XCTAssertTrue(zip(rows, group.stepViews).allSatisfy { $0 === $1 })
+        XCTAssertGreaterThan(fittedHeight(of: cell, width: 390), height)
+    }
+
+    /// Steps' details open and close, and closing the group takes its rows away.
+    func testOpeningAStepGrowsTheCell() throws {
+        let cell = ChatMessageCell(frame: CGRect(x: 0, y: 0, width: 390, height: 44))
+        let steps = (0 ..< 3).map { ChatActivity(title: "Step \($0)", systemImage: "brain", detail: String(repeating: "Some detail. ", count: 30)) }
+        configureSteps(cell, steps, open: [0])
+        let listed = fittedHeight(of: cell, width: 390)
+        configureSteps(cell, steps, open: [0, 10001])
+        XCTAssertGreaterThan(fittedHeight(of: cell, width: 390), listed + 40)
+        configureSteps(cell, steps, open: [0])
+        XCTAssertEqual(fittedHeight(of: cell, width: 390), listed, accuracy: 0.5)
+        configureSteps(cell, steps, open: [])
+        XCTAssertLessThan(fittedHeight(of: cell, width: 390), listed)
+        XCTAssertEqual(activityViews(in: cell).first?.stepViews.count, 0)
+    }
 }
