@@ -259,28 +259,6 @@ final class ChatLinkLabel: UILabel {
         return hasSpoiler ? spoken as String : nil
     }
 
-    /// UILabel can measure text with indented lines (quotes, lists) shorter than it draws it, which cut off the last
-    /// line and put the time over it, so that text is at least as tall as TextKit lays it out.
-    override var intrinsicContentSize: CGSize {
-        var size = super.intrinsicContentSize
-        guard preferredMaxLayoutWidth > 0, let text = attributedText, Self.hasIndentedLines(text) else { return size }
-        let (storage, layoutManager, container) = layout(in: text, width: preferredMaxLayoutWidth)
-        withExtendedLifetime(storage) {
-            size.height = max(size.height, ceil(layoutManager.usedRect(for: container).height))
-        }
-        return size
-    }
-
-    private static func hasIndentedLines(_ text: NSAttributedString) -> Bool {
-        var found = false
-        text.enumerateAttribute(.paragraphStyle, in: NSRange(location: 0, length: text.length)) { value, _, stop in
-            guard let style = value as? NSParagraphStyle, style.headIndent > 0 else { return }
-            found = true
-            stop.pointee = true
-        }
-        return found
-    }
-
     override func layoutSubviews() {
         super.layoutSubviews()
         layoutQuoteBars()
@@ -393,22 +371,15 @@ final class ChatLinkLabel: UILabel {
     /// returned so the caller keeps it alive; the layout manager holds it weakly.
     private func layout(in text: NSAttributedString) -> (NSTextStorage, NSLayoutManager, NSTextContainer, CGFloat)? {
         guard bounds.width > 0 else { return nil }
-        let (storage, layoutManager, container) = layout(in: text, width: bounds.width)
-        let used = layoutManager.usedRect(for: container)
-        return (storage, layoutManager, container, max(0, (bounds.height - used.height) / 2))
-    }
-
-    private func layout(in text: NSAttributedString, width: CGFloat) -> (NSTextStorage, NSLayoutManager, NSTextContainer) {
         let storage = NSTextStorage(attributedString: text)
         let layoutManager = NSLayoutManager()
-        let container = NSTextContainer(size: CGSize(width: width, height: .greatestFiniteMagnitude))
+        let container = NSTextContainer(size: CGSize(width: bounds.width, height: .greatestFiniteMagnitude))
         container.lineFragmentPadding = 0
         container.maximumNumberOfLines = numberOfLines
         layoutManager.addTextContainer(container)
         storage.addLayoutManager(layoutManager)
-        // `usedRect` alone doesn't lay the text out.
-        layoutManager.ensureLayout(for: container)
-        return (storage, layoutManager, container)
+        let used = layoutManager.usedRect(for: container)
+        return (storage, layoutManager, container, max(0, (bounds.height - used.height) / 2))
     }
 
     /// Lays the text out with TextKit at the label's size to find the character under the point.

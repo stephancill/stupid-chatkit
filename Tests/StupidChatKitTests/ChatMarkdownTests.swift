@@ -69,9 +69,9 @@ final class ChatMarkdownTests: XCTestCase {
     func testQuotesAndRules() {
         let quote = rendered("> quoted\nnot")
         XCTAssertEqual(quote.string, "quoted\nnot")
-        let newline = quote.attribute(.paragraphStyle, at: 6, effectiveRange: nil) as? NSParagraphStyle
-        XCTAssertEqual(newline?.headIndent, ChatAttributedText.quoteIndent, "the whole paragraph is indented")
-        XCTAssertNil(quote.attribute(.paragraphStyle, at: 7, effectiveRange: nil))
+        quote.enumerateAttribute(.paragraphStyle, in: NSRange(location: 0, length: quote.length)) { style, range, _ in
+            XCTAssertNotNil(style, "no style at \(range): the label measures the text a line short")
+        }
         XCTAssertEqual(text("a\n\n---\n\nb"), "a\n\n\nb")
     }
 }

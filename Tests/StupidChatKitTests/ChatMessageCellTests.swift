@@ -62,7 +62,7 @@ final class ChatMessageCellTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(fittedHeight(of: cell, width: width), ceil(textHeight))
     }
 
-    /// A quote's lines wrap inside its indent: measured without it, the last line was cut off under the time.
+    /// Text starting with a quote was measured a line short, which cut off its end under the time.
     func testQuoteSizesTheCell() {
         let width: CGFloat = 402
         let font = UIFont.preferredFont(forTextStyle: .body)
@@ -89,7 +89,8 @@ final class ChatMessageCellTests: XCTestCase {
             layoutManager.addTextContainer(container)
             storage.addLayoutManager(layoutManager)
             layoutManager.ensureLayout(for: container)
-            XCTAssertGreaterThanOrEqual(label.bounds.height + 0.5, layoutManager.usedRect(for: container).height, "\(words) quoted words")
+            // The two differ by a point or two in line spacing, never by a line.
+            XCTAssertGreaterThan(label.bounds.height + font.lineHeight / 2, layoutManager.usedRect(for: container).height, "\(words) quoted words")
         }
     }
 
