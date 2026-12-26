@@ -108,7 +108,8 @@ enum ChatAttributedText {
             text.deleteCharacters(in: NSRange(location: line.location, length: marker))
             let quoted = NSRange(location: line.location, length: line.length - marker)
             guard quoted.length > 0 else { continue }
-            text.addAttribute(.paragraphStyle, value: style, range: quoted)
+            // With its newline: a paragraph of two styles is measured without its indent and drawn with it.
+            text.addAttribute(.paragraphStyle, value: style, range: (text.string as NSString).paragraphRange(for: quoted))
             text.addAttribute(.chatQuote, value: true, range: quoted)
             text.enumerateAttribute(.foregroundColor, in: quoted) { value, range, _ in
                 // Links and mentions keep their color.

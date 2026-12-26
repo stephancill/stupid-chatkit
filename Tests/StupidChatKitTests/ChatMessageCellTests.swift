@@ -62,6 +62,41 @@ final class ChatMessageCellTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(fittedHeight(of: cell, width: width), ceil(textHeight))
     }
 
+    /// A quote's lines wrap inside its indent: measured without it, the last line was cut off under the time.
+    func testQuoteSizesTheCell() {
+        let width: CGFloat = 402
+        let font = UIFont.preferredFont(forTextStyle: .body)
+        for words in 1 ... 40 {
+            let markdown = "> " + Array(repeating: "quoted", count: words).joined(separator: " ") + "\n\nhmm what about using some kind of tunnel for that"
+            let body = ChatAttributedText.make(
+                ChatMarkdown.parse(markdown), color: .label, linkColor: .link, codeBackground: .gray, underlinesMentions: false,
+                mentionPattern: nil, mentionNames: [:], redactsMentions: false, font: font, formatsQuotes: true,
+            )
+            let cell = ChatMessageCell(frame: CGRect(x: 0, y: 0, width: width, height: 44))
+            cell.configure(
+                message: ChatMessage(id: "q", sender: ChatUser(id: "ada", name: "Ada", avatarURL: nil), timestamp: Date(), text: markdown, isOwn: false),
+                layout: ChatBubbleLayout(isOwn: false, isSystem: false, showsName: false, showsAvatar: true, startsGroup: true),
+                reply: nil, avatarURL: nil, body: body, embeds: [], reactions: [], actions: .init(), availableWidth: width,
+            )
+            cell.frame.size.height = fittedHeight(of: cell, width: width)
+            cell.layoutIfNeeded()
+            guard let label = Self.label(in: cell), let text = label.attributedText else { return XCTFail("no text") }
+
+            let storage = NSTextStorage(attributedString: text)
+            let layoutManager = NSLayoutManager()
+            let container = NSTextContainer(size: CGSize(width: label.bounds.width, height: .greatestFiniteMagnitude))
+            container.lineFragmentPadding = 0
+            layoutManager.addTextContainer(container)
+            storage.addLayoutManager(layoutManager)
+            layoutManager.ensureLayout(for: container)
+            XCTAssertGreaterThanOrEqual(label.bounds.height + 0.5, layoutManager.usedRect(for: container).height, "\(words) quoted words")
+        }
+    }
+
+    private static func label(in view: UIView) -> ChatLinkLabel? {
+        view as? ChatLinkLabel ?? view.subviews.lazy.compactMap(label).first
+    }
+
     /// A post sizes its cell, shows twelve lines of a long text until opened, and its quote adds to it.
     func testPostSizesTheCellAndOpensToItsWholeText() {
         let width: CGFloat = 390
