@@ -75,7 +75,21 @@ enum ChatAttributedText {
         if formatsQuotes {
             formatQuotes(in: result, color: color)
         }
+        styleEveryParagraph(of: result)
         return result
+    }
+
+    /// UILabel measures text that starts with a paragraph style (a quote, a list) and has none further on a line
+    /// short, which cut off its end and put the time over it. Text without any style is left to the label.
+    private static func styleEveryParagraph(of text: NSMutableAttributedString) {
+        var unstyled: [NSRange] = []
+        text.enumerateAttribute(.paragraphStyle, in: NSRange(location: 0, length: text.length)) { value, range, _ in
+            if value == nil { unstyled.append(range) }
+        }
+        guard unstyled != [NSRange(location: 0, length: text.length)] else { return }
+        for range in unstyled {
+            text.addAttribute(.paragraphStyle, value: NSParagraphStyle.default, range: range)
+        }
     }
 
     /// An item's lines start after its marker, under each other.

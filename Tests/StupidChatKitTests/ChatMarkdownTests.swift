@@ -67,7 +67,11 @@ final class ChatMarkdownTests: XCTestCase {
     }
 
     func testQuotesAndRules() {
-        XCTAssertEqual(rendered("> quoted\nnot").string, "quoted\nnot")
+        let quote = rendered("> quoted\nnot")
+        XCTAssertEqual(quote.string, "quoted\nnot")
+        quote.enumerateAttribute(.paragraphStyle, in: NSRange(location: 0, length: quote.length)) { style, range, _ in
+            XCTAssertNotNil(style, "no style at \(range): the label measures the text a line short")
+        }
         XCTAssertEqual(text("a\n\n---\n\nb"), "a\n\n\nb")
     }
 }
