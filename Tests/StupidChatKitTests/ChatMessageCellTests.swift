@@ -62,12 +62,12 @@ final class ChatMessageCellTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(fittedHeight(of: cell, width: width), ceil(textHeight))
     }
 
-    /// Text starting with a quote was measured a line short, which cut off its end under the time.
-    func testQuoteSizesTheCell() {
+    /// Text starting with a quote or a list was measured a line short, which cut off its end under the time.
+    func testIndentedTextSizesTheCell() {
         let width: CGFloat = 402
         let font = UIFont.preferredFont(forTextStyle: .body)
-        for words in 1 ... 40 {
-            let markdown = "> " + Array(repeating: "quoted", count: words).joined(separator: " ") + "\n\nhmm what about using some kind of tunnel for that"
+        for (marker, words) in ["> ", "- "].flatMap({ marker in (1 ... 40).map { (marker, $0) } }) {
+            let markdown = marker + Array(repeating: "quoted", count: words).joined(separator: " ") + "\n\nhmm what about using some kind of tunnel for that"
             let body = ChatAttributedText.make(
                 ChatMarkdown.parse(markdown), color: .label, linkColor: .link, codeBackground: .gray, underlinesMentions: false,
                 mentionPattern: nil, mentionNames: [:], redactsMentions: false, font: font, formatsQuotes: true,
@@ -90,7 +90,7 @@ final class ChatMessageCellTests: XCTestCase {
             storage.addLayoutManager(layoutManager)
             layoutManager.ensureLayout(for: container)
             // The two differ by a point or two in line spacing, never by a line.
-            XCTAssertGreaterThan(label.bounds.height + font.lineHeight / 2, layoutManager.usedRect(for: container).height, "\(words) quoted words")
+            XCTAssertGreaterThan(label.bounds.height + font.lineHeight / 2, layoutManager.usedRect(for: container).height, "\(words) words after \(marker)")
         }
     }
 
