@@ -1172,9 +1172,9 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
 
         if let editingMessage {
             replyPreview.isHidden = false
-            replyPreviewName.text = "Edit Message"
+            replyPreviewName.text = viewModel.isForking ? "Fork to New Chat" : "Edit Message"
             replyPreviewText.text = mentionText(editingMessage.previewText).replacingOccurrences(of: "\n", with: " ")
-            replyPreviewCancel.accessibilityLabel = "Cancel Editing"
+            replyPreviewCancel.accessibilityLabel = viewModel.isForking ? "Cancel Fork" : "Cancel Editing"
         } else if let forwarding {
             replyPreview.isHidden = false
             replyPreviewName.text = "Forward from \(ChatRedaction.name(forwarding.originName ?? forwarding.message.sender.name ?? "You"))"
@@ -1206,10 +1206,12 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
         attachButton.isEnabled = attaches
         attachButton.alpha = attaches ? 1 : 0.35
         stickerButton.isHidden = !viewModel.offersStickers || editingMessage != nil || isReadOnly
-        let sendImage = showsStop ? "stop.circle.fill" : (editingMessage == nil ? "arrow.up.circle.fill" : "checkmark.circle.fill")
+        // A fork sends its message, in another chat.
+        let savesEdit = editingMessage != nil && !viewModel.isForking
+        let sendImage = showsStop ? "stop.circle.fill" : (!savesEdit ? "arrow.up.circle.fill" : "checkmark.circle.fill")
         if sendButton.configuration?.image != UIImage(systemName: sendImage) {
             sendButton.configuration?.image = UIImage(systemName: sendImage)
-            sendButton.accessibilityLabel = showsStop ? "Stop" : (editingMessage == nil ? "Send" : "Save")
+            sendButton.accessibilityLabel = showsStop ? "Stop" : (savesEdit ? "Save" : "Send")
         }
 
         // The send button appears only once there is something to send, like Messages — or as a stop button while busy.
@@ -2543,9 +2545,20 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
                 Task { await self.viewModel.startForward(message) }
             }))
         }
+        for action in viewModel.actions(on: message) {
+            menu.items.append(.action(ChatMessageMenu.Action(title: action.title, image: action.systemImage.flatMap { UIImage(systemName: $0) }) { [weak self] in
+                guard let self else { return }
+                Task { await self.viewModel.perform(action, on: message) }
+            }))
+        }
         if viewModel.canEdit(message) {
             menu.items.append(.action(ChatMessageMenu.Action(title: "Edit", image: UIImage(systemName: "pencil")) { [weak self] in
                 self?.beginEditing(id)
+            }))
+        }
+        if viewModel.canFork(message) {
+            menu.items.append(.action(ChatMessageMenu.Action(title: "Fork", image: UIImage(systemName: "arrow.triangle.branch")) { [weak self] in
+                self?.beginForking(id)
             }))
         }
         if !text.isEmpty {
@@ -3121,6 +3134,12 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
     private func beginEditing(_ id: String) {
         guard let message = messagesById[id] else { return }
         viewModel.startEditing(message)
+        textView.becomeFirstResponder()
+    }
+
+    private func beginForking(_ id: String) {
+        guard let message = messagesById[id] else { return }
+        viewModel.startForking(message)
         textView.becomeFirstResponder()
     }
 

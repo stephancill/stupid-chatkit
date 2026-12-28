@@ -89,7 +89,7 @@ public struct ChatOutgoingLink: Equatable, Sendable {
 /// owns the screen's state and the behavior every chat shares: connecting, polling, paging, unread counting and
 /// the divider, read-marker debouncing, snapshots, drafts and optimistic sending.
 ///
-/// Optional abilities are separate protocols (editing, deleting, reactions, unseen reactions, read receipts, audio previews, live updates,
+/// Optional abilities are separate protocols (editing, forking, message actions, deleting, reactions, unseen reactions, read receipts, audio previews, live updates,
 /// quoted messages, windows of older history, typing, mentions, custom emoji, stickers, voice messages, commands, links), so a chat offers an action exactly when its adapter
 /// implements it.
 @MainActor
@@ -243,6 +243,48 @@ public protocol ChatEditing: ChatAdapter {
     func editableText(of message: ChatMessage) -> String?
     /// Saves the new text. When it returns, `messages` shows the edit or the network's copy of it.
     func edit(_ messageId: String, text: String) async throws
+    /// Whether an edit that leaves the text as it was is still saved, such as with an assistant that answers the
+    /// edited message again; `false` unless implemented.
+    var savesUnchangedEdits: Bool { get }
+}
+
+public extension ChatEditing {
+    var savesUnchangedEdits: Bool {
+        false
+    }
+}
+
+/// Starting another chat from one of the user's messages, such as with an assistant: the new chat has this one's
+/// history up to the message, then the message as changed in the composer. This chat stays as it is.
+@MainActor
+public protocol ChatForking: ChatAdapter {
+    /// The text the composer starts from, or `nil` when no chat can start from this message.
+    func forkableText(of message: ChatMessage) -> String?
+    /// Starts the chat with the text in the message's place. The app opens it.
+    func fork(_ messageId: String, text: String) async throws
+}
+
+/// Actions of the chat's own in a message's long-press menu, such as sending a waiting message at once. They are
+/// offered on messages still sending too, once the adapter's history has them.
+@MainActor
+public protocol ChatMessageActing: ChatAdapter {
+    /// Read as the menu opens.
+    func actions(on message: ChatMessage) -> [ChatMessageAction]
+    /// A change the action makes to the messages arrives as usual.
+    func perform(_ action: ChatMessageAction, on messageId: String) async throws
+}
+
+/// An item an adapter adds to a message's long-press menu.
+public struct ChatMessageAction: Equatable, Sendable, Identifiable {
+    public var id: String
+    public var title: String
+    public var systemImage: String?
+
+    public init(id: String, title: String, systemImage: String? = nil) {
+        self.id = id
+        self.title = title
+        self.systemImage = systemImage
+    }
 }
 
 /// Deleting the user's sent messages for everyone in the chat.
@@ -921,9 +963,16 @@ public final class AdapterChatViewModel<Adapter: ChatAdapter>: ChatViewModel {
     /// command waits for the network instead, since it may post nothing.
     override public func send() async {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if editingMessage != nil, isForking {
+            guard !text.isEmpty, let forking = adapter as? any ChatForking else { return }
+            await fork(text: text) { id, text in
+                try await forking.fork(id, text: text)
+            }
+            return
+        }
         if editingMessage != nil {
             guard !text.isEmpty, let editing = adapter as? any ChatEditing else { return }
-            await editOptimistically(text: text) { [weak self] id, text in
+            await editOptimistically(text: text, savesUnchanged: editing.savesUnchangedEdits) { [weak self] id, text in
                 try await editing.edit(id, text: text)
                 self?.adapterDidChange()
             }
@@ -1257,6 +1306,27 @@ public final class AdapterChatViewModel<Adapter: ChatAdapter>: ChatViewModel {
 
     override public func editableText(of message: ChatMessage) -> String? {
         (adapter as? any ChatEditing)?.editableText(of: message)
+    }
+
+    override public func forkableText(of message: ChatMessage) -> String? {
+        (adapter as? any ChatForking)?.forkableText(of: message)
+    }
+
+    override public func actions(on message: ChatMessage) -> [ChatMessageAction] {
+        // A sending copy of the framework's own has an id the adapter doesn't know.
+        guard !isReadOnly, message.isUserMessage, !message.isDeleted, history.contains(where: { $0.id == message.id }) else { return [] }
+        return (adapter as? any ChatMessageActing)?.actions(on: message) ?? []
+    }
+
+    override public func perform(_ action: ChatMessageAction, on message: ChatMessage) async {
+        guard let acting = adapter as? any ChatMessageActing else { return }
+        errorMessage = nil
+        do {
+            try await acting.perform(action, on: message.id)
+            adapterDidChange()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     override public func networkAllowsDeleting(_ message: ChatMessage) -> Bool {

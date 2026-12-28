@@ -114,6 +114,12 @@ An adapter that adopts `ChatVideoSending` is offered videos as well: the sheet's
 
 Editing works the same way (`editOptimistically`): the edited message shows the new text at once, and keeps it until `history` changes the message (the network's copy may read differently, such as Telegram's mentions); a failure shows it as it was and puts the edit back in the composer. While editing, the composer's draft, attachments and reply are put aside, and the edit's text is never saved as the draft. Tapping the reply or edit shown above the composer scrolls to that message (`showComposerReference()`, through `jump(to:)`, so one far back opens in a window around it) and leaves it in the composer; a forward's message is in another chat, so tapping it does nothing. A jump centres the message between the bars, unless it is taller than that space (an album with the keyboard up), when it shows from its top, so the sender and start are on screen rather than its middle.
 
+An edit that leaves the text as it was saves nothing, unless the adapter says so (`savesUnchangedEdits`), such as with an assistant that answers the message again.
+
+An adapter that adopts `ChatForking` offers Fork beside Edit on the user's messages: the message's text goes in the composer as with an edit (`editingMessage` with `isForking`, headed "Fork to New Chat"), and sending hands it to the adapter, which starts another chat with this one's history up to the message; the app opens it. This chat shows nothing new and its composer gets back what was being written. A failure puts the text back.
+
+An adapter that adopts `ChatMessageActing` adds items of its own to a message's long-press menu, before Edit, such as sending a waiting message at once. They are offered on any message in the adapter's history, also one it shows as sending, but not on the framework's own sending copies, whose ids the adapter doesn't know.
+
 ## Stickers
 
 Stickers are drawn by the kit, with no dependency (`Sources/StupidChatKit/Stickers`):

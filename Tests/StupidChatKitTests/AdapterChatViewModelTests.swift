@@ -963,6 +963,70 @@ final class AdapterChatViewModelTests: XCTestCase {
         chat.disconnect()
     }
 
+    func testAnUnchangedEditIsSavedWhereTheAdapterWantsIt() async {
+        let adapter = FakeEditingAdapter()
+        adapter.savesUnchangedEdits = true
+        adapter.pages = [[message(2, own: true)]]
+        let chat = makeChat(adapter)
+        await chat.connect()
+        chat.startEditing(message(2, own: true))
+        await chat.send()
+        XCTAssertEqual(adapter.edits.map(\.text), ["Message 2"])
+        XCTAssertNil(chat.editingMessage)
+        chat.disconnect()
+    }
+
+    func testForkingLeavesTheChatAndGivesBackWhatWasBeingWritten() async {
+        let adapter = FakeForkingAdapter()
+        adapter.pages = [[message(1), message(2, own: true)]]
+        let chat = makeChat(adapter)
+        await chat.connect()
+        XCTAssertFalse(chat.canFork(message(1)), "someone else's message")
+        XCTAssertFalse(chat.canEdit(message(2, own: true)), "the adapter only forks")
+        chat.draft = "Half written"
+        chat.startForking(message(2, own: true))
+        XCTAssertTrue(chat.isForking)
+        XCTAssertEqual(chat.draft, "Message 2")
+        chat.draft = "Changed "
+        await chat.send()
+        XCTAssertEqual(adapter.forks.map(\.id), ["2"])
+        XCTAssertEqual(adapter.forks.map(\.text), ["Changed"])
+        XCTAssertEqual(chat.messages.map(\.text), ["Message 1", "Message 2"])
+        XCTAssertNil(chat.editingMessage)
+        XCTAssertEqual(chat.draft, "Half written")
+        chat.disconnect()
+    }
+
+    func testAFailedForkReturnsTheText() async {
+        let adapter = FakeForkingAdapter()
+        adapter.forkError = URLError(.notConnectedToInternet)
+        adapter.pages = [[message(2, own: true)]]
+        let chat = makeChat(adapter)
+        await chat.connect()
+        chat.startForking(message(2, own: true))
+        chat.draft = "Changed"
+        await chat.send()
+        XCTAssertEqual(chat.editingMessage?.id, "2")
+        XCTAssertTrue(chat.isForking)
+        XCTAssertEqual(chat.draft, "Changed")
+        XCTAssertNotNil(chat.errorMessage)
+        chat.disconnect()
+    }
+
+    func testTheAdaptersActionsAreOfferedOnMessagesItHas() async {
+        let adapter = FakeForkingAdapter()
+        adapter.pages = [[message(2, own: true)]]
+        let chat = makeChat(adapter)
+        await chat.connect()
+        let action = ChatMessageAction(id: "now", title: "Send Now")
+        XCTAssertEqual(chat.actions(on: message(2, own: true)), [action])
+        XCTAssertTrue(chat.actions(on: message(3, own: true)).isEmpty, "not in the chat's history")
+        await chat.perform(action, on: message(2, own: true))
+        XCTAssertEqual(adapter.performed, ["now 2"])
+        XCTAssertTrue(makeChat(FakeAdapter()).actions(on: message(2, own: true)).isEmpty)
+        chat.disconnect()
+    }
+
     func testStickersAreOfferedOnlyWhereTheAdapterSendsThem() async throws {
         XCTAssertFalse(makeChat(FakeAdapter()).offersStickers)
         let adapter = FakeStickerAdapter()
@@ -1649,7 +1713,34 @@ private final class FakeWindowingAdapter: FakeAdapter, ChatWindowing, ChatComman
 }
 
 @MainActor
+private final class FakeForkingAdapter: FakeAdapter, ChatForking, ChatMessageActing {
+    var forkError: Error?
+    private(set) var forks: [(id: String, text: String)] = []
+    private(set) var performed: [String] = []
+
+    func forkableText(of message: ChatMessage) -> String? {
+        message.text
+    }
+
+    func fork(_ messageId: String, text: String) async throws {
+        if let forkError {
+            throw forkError
+        }
+        forks.append((messageId, text))
+    }
+
+    func actions(on _: ChatMessage) -> [ChatMessageAction] {
+        [ChatMessageAction(id: "now", title: "Send Now")]
+    }
+
+    func perform(_ action: ChatMessageAction, on messageId: String) async throws {
+        performed.append("\(action.id) \(messageId)")
+    }
+}
+
+@MainActor
 private final class FakeEditingAdapter: FakeAdapter, ChatEditing {
+    var savesUnchangedEdits = false
     var editError: Error?
     /// Off for a network whose copy of the edit arrives later.
     var appliesEdits = true

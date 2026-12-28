@@ -674,6 +674,9 @@ public class ChatViewModel: ObservableObject {
     @Published public internal(set) var forwarding: ChatForward?
     /// The user's message being edited (`startEditing(_:)`): the composer holds its text, and sending saves it.
     @Published public internal(set) var editingMessage: ChatMessage?
+    /// The edit in the composer starts another chat (`startForking(_:)`) rather than changing the message. Set before
+    /// `editingMessage`, which it means nothing without.
+    @Published public internal(set) var isForking = false
     /// A message the view should scroll to and highlight, set by `jump(to:)`.
     @Published public internal(set) var jumpTarget: String?
     /// While set, the user is searching the chat (`beginSearch()`), and the composer gives way to the results.
@@ -1298,9 +1301,15 @@ public class ChatViewModel: ObservableObject {
     /// is saved or cancelled.
     public func startEditing(_ message: ChatMessage) {
         guard canEdit(message), let text = editableText(of: message) else { return }
+        edit(message, text: text, forking: false)
+    }
+
+    /// Puts a message's text in the composer, to save as an edit or to start another chat with.
+    private func edit(_ message: ChatMessage, text: String, forking: Bool) {
         if editingMessage == nil {
             composerBeforeEdit = (draft, attachments, replyingTo)
         }
+        isForking = forking
         editingMessage = message
         attachments = []
         replyingTo = nil
@@ -1317,15 +1326,57 @@ public class ChatViewModel: ObservableObject {
         replyingTo = before?.replyingTo
     }
 
+    /// The text another chat can start from the user's message with, or `nil` where that isn't possible; networks
+    /// that fork override this.
+    public func forkableText(of _: ChatMessage) -> String? {
+        nil
+    }
+
+    /// Whether the Fork action is offered for the message.
+    public func canFork(_ message: ChatMessage) -> Bool {
+        message.isOwn && message.isUserMessage && !message.isSending && !message.isDeleted && !isReadOnly
+            && forkableText(of: message) != nil
+    }
+
+    /// Puts the message's text in the composer; sending starts another chat with it (`ChatForking`). What was being
+    /// written waits as with an edit.
+    public func startForking(_ message: ChatMessage) {
+        guard canFork(message), let text = forkableText(of: message) else { return }
+        edit(message, text: text, forking: true)
+    }
+
+    /// Starts the other chat. This one shows nothing new, and its composer goes back to what was being written. A
+    /// failure puts the text back, if the user hasn't started another message.
+    func fork(text: String, deliver: (_ messageId: String, _ text: String) async throws -> Void) async {
+        guard let message = editingMessage else { return }
+        errorMessage = nil
+        cancelEditing()
+        do {
+            try await deliver(message.id, text)
+        } catch {
+            errorMessage = error.localizedDescription
+            if editingMessage == nil, draft.isEmpty, attachments.isEmpty, replyingTo == nil {
+                edit(message, text: text, forking: true)
+            }
+        }
+    }
+
+    /// The network's own actions for the message (`ChatMessageActing`); networks that have some override this.
+    public func actions(on _: ChatMessage) -> [ChatMessageAction] {
+        []
+    }
+
+    public func perform(_: ChatMessageAction, on _: ChatMessage) async {}
+
     /// The optimistic edit every network shares, like `sendOptimistically`: the message shows the new text at once
     /// and the composer goes back to what was being written, while `deliver` saves it. Unchanged text saves
-    /// nothing. A failure shows the message as it was and puts the edit back in the composer, if the user hasn't
+    /// nothing, unless `savesUnchanged`. A failure shows the message as it was and puts the edit back in the composer, if the user hasn't
     /// started another message.
-    func editOptimistically(text: String, deliver: (_ messageId: String, _ text: String) async throws -> Void) async {
+    func editOptimistically(text: String, savesUnchanged: Bool = false, deliver: (_ messageId: String, _ text: String) async throws -> Void) async {
         guard let editing = editingMessage else { return }
         let id = editing.id
         let current = message(withId: id) ?? editing
-        guard text != editableText(of: current)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+        guard savesUnchanged || text != editableText(of: current)?.trimmingCharacters(in: .whitespacesAndNewlines) else {
             cancelEditing()
             return
         }
