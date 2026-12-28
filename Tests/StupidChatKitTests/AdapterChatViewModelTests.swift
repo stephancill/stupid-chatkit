@@ -771,6 +771,19 @@ final class AdapterChatViewModelTests: XCTestCase {
         chat.disconnect()
     }
 
+    /// A room's name can load after the messages naming it, which render again when it does.
+    func testPlaceNamesFollowTheAdapter() async {
+        let adapter = FakeLinkingAdapter()
+        adapter.pages = [[message(1)]]
+        let chat = makeChat(adapter)
+        await chat.connect()
+        XCTAssertEqual(chat.placeNames, [:])
+        adapter.placeNames = ["42": "Declarative UIs"]
+        adapter.onChange?()
+        XCTAssertEqual(chat.placeNames, ["42": "Declarative UIs"])
+        chat.disconnect()
+    }
+
     func testReceiptsShowSentThenSeenOnTheUsersConfirmedMessages() async {
         let adapter = FakeReceiptsAdapter()
         adapter.pages = [[message(1, own: true), message(2), message(3, own: true)]]
@@ -1927,6 +1940,34 @@ private final class FakeReceiptsAdapter: FakeAdapter, ChatReadReceipts {
 
     func receipt(for message: ChatMessage) -> ChatReceipt? {
         (Int(message.id) ?? 0) <= seenUpTo ? .seen : .sent
+    }
+}
+
+@MainActor
+private final class FakeLinkingAdapter: FakeAdapter, ChatLinking {
+    var placeNames: [String: String] = [:]
+    let linkBaseURL: URL? = nil
+    let referencePattern: NSRegularExpression? = nil
+    let referencePrefix: String? = nil
+
+    func link(toMessage _: String) -> URL? {
+        nil
+    }
+
+    func linkTarget(for _: URL) -> ChatLinkTarget? {
+        nil
+    }
+
+    func placeLabel(forLink _: URL) -> ChatPlaceLabel? {
+        nil
+    }
+
+    func placeLabel(forReference _: String) -> ChatPlaceLabel? {
+        nil
+    }
+
+    func referenceSuggestions(for _: String) -> [ChatReferenceSuggestion] {
+        []
     }
 }
 

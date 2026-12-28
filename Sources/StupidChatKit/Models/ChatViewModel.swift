@@ -718,6 +718,8 @@ public class ChatViewModel: ObservableObject {
     @Published public internal(set) var composerMenu: ChatComposerMenu?
     /// User id → name, for showing `@` mentions by name.
     @Published public internal(set) var mentionNames: [String: String] = [:]
+    /// The names links and references to places read by, by the id they hold.
+    @Published public internal(set) var placeNames: [String: String] = [:]
     /// Key → the network's custom emoji, shown as images in text and reactions; empty when it has none.
     @Published public internal(set) var customEmojis: [String: ChatCustomEmoji] = [:]
     @Published public var errorMessage: String?

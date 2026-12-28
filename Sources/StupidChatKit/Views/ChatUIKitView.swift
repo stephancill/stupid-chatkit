@@ -826,6 +826,13 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
         viewModel.$mentionNames.dropFirst().removeDuplicates()
             .sink { [weak self] _ in DispatchQueue.main.async { self?.reconfigureMentions() } }
             .store(in: &cancellables)
+        viewModel.$placeNames.removeDuplicates()
+            .scan(([:], [:])) { ($0.1, $1) }.dropFirst()
+            .sink { [weak self] (old: [String: String], new: [String: String]) in
+                let changed = Set(old.keys).union(new.keys).filter { old[$0] != new[$0] }
+                DispatchQueue.main.async { self?.reconfigurePlaces(changed) }
+            }
+            .store(in: &cancellables)
         viewModel.$customEmojis.dropFirst().removeDuplicates()
             .sink { [weak self] _ in DispatchQueue.main.async { self?.reconfigureCustomEmojis() } }
             .store(in: &cancellables)
@@ -1075,6 +1082,15 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
         reconfigure(messageRows { _, message in
             let quoted = message.replyToId.flatMap { viewModel.message(withId: $0)?.text } ?? ""
             return (message.text ?? "").contains("@") || quoted.contains("@")
+        })
+    }
+
+    /// Links and references to places show names, so messages holding a place's id render again when its name changes.
+    private func reconfigurePlaces(_ ids: Set<String>) {
+        attributedCache.removeAll()
+        reconfigure(messageRows { _, message in
+            guard let text = message.text else { return false }
+            return ids.contains { text.contains($0) }
         })
     }
 

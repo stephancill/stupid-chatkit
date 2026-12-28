@@ -532,10 +532,19 @@ public protocol ChatLinking: ChatMessageLinking {
     var referencePattern: NSRegularExpression? { get }
     /// How a reference reads; `nil` keeps it as written.
     func placeLabel(forReference reference: String) -> ChatPlaceLabel?
+    /// The names places read by, by the id their links and references hold. Messages naming one render again when
+    /// its name changes, such as when it loads after they were shown.
+    var placeNames: [String: String] { get }
     /// What starts a reference the composer completes, such as `#`.
     var referencePrefix: String? { get }
     /// Places to offer for a typed reference; an empty query lists them to browse.
     func referenceSuggestions(for query: String) -> [ChatReferenceSuggestion]
+}
+
+public extension ChatLinking {
+    var placeNames: [String: String] {
+        [:]
+    }
 }
 
 enum AdapterChatViewModelLimits {
@@ -1614,6 +1623,9 @@ public final class AdapterChatViewModel<Adapter: ChatAdapter>: ChatViewModel {
         }
         if let mentioning = adapter as? any ChatMentioning, mentionNames != mentioning.mentionNames {
             mentionNames = mentioning.mentionNames
+        }
+        if let linking = adapter as? any ChatLinking, case let names = linking.placeNames, placeNames != names {
+            placeNames = names
         }
         if let choices = adapter as? any ChatReactionChoices, reactionChoices != choices.reactionChoices {
             reactionChoices = choices.reactionChoices
