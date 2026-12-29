@@ -433,22 +433,25 @@ final class ChatVoiceView: UIView {
         }
     }
 
-    /// "Transcribe in" the user's languages first, then every language the device supports.
+    /// "Transcribe in" the app's transcriber's languages, or else the user's, first; then every language the system's
+    /// supports.
     private static func languageMenu(transcribe: @escaping @MainActor (Locale?) -> Void) -> UIMenu {
         UIMenu(title: "Transcribe in", children: [UIDeferredMenuElement.uncached { completion in
             Task { @MainActor in
-                guard #available(iOS 26, *) else { return completion([]) }
-                let yours = await ChatVoiceTranscriber.supported(ChatKit.transcriptionLanguages()).map(\.locale)
-                let all = await ChatVoiceTranscriber.supportedLanguages()
                 @MainActor func action(_ locale: Locale) -> UIAction {
-                    UIAction(title: ChatVoiceTranscriber.name(locale)) { _ in
+                    UIAction(title: ChatTranscript.languageName(locale)) { _ in
                         transcribe(locale)
                     }
                 }
-                completion([
-                    UIMenu(options: .displayInline, children: yours.map(action)),
-                    UIMenu(title: "Other Languages", children: all.map(action)),
-                ])
+                let installed = ChatKit.voiceTranscriber?.languages ?? []
+                guard #available(iOS 26, *) else { return completion(installed.map(action)) }
+                let yours = await ChatVoiceTranscriber.supported(ChatKit.transcriptionLanguages()).map(\.locale)
+                let all = await ChatVoiceTranscriber.supportedLanguages()
+                var sections = [installed, yours].filter { !$0.isEmpty }.map { UIMenu(options: .displayInline, children: $0.map(action)) }
+                if !all.isEmpty {
+                    sections.append(UIMenu(title: "Other Languages", children: all.map(action)))
+                }
+                completion(sections)
             }
         }])
     }

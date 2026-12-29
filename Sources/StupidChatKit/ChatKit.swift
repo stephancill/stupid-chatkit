@@ -27,6 +27,9 @@ public enum ChatKit {
     /// The languages voice messages are transcribed in, most likely first; each is tried until one is clearly
     /// right. The default is the user's preferred languages.
     public static var transcriptionLanguages: () -> [Locale] = { Locale.preferredLanguages.map(Locale.init(identifier:)) }
+    /// The app's own transcriber for voice messages, tried before the system's. `nil` (the default) leaves them to the
+    /// system, which needs iOS 26.
+    public static var voiceTranscriber: (any ChatVoiceTranscribing)?
     /// Where every chat's history is kept. The default is in Application Support; an app whose notification
     /// extension writes messages too sets one in its App Group container before any chat is made.
     public static var store: ChatStore = {

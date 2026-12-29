@@ -470,7 +470,7 @@ final class ChatMessageFocusController: UIViewController, UITextViewDelegate {
             case let .submenu(title, _, children):
                 let button = row(title: title, image: image, chevron: true)
                 button.menu = UIMenu(children: children.map { child in
-                    UIAction(title: child.title, image: child.image) { [weak self] _ in self?.perform(child) }
+                    UIAction(title: child.title, image: child.image, state: child.isOn ? .on : .off) { [weak self] _ in self?.perform(child) }
                 })
                 button.showsMenuAsPrimaryAction = true
                 // Opening upward from the bottom row would otherwise reverse the order.

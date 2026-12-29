@@ -1764,7 +1764,8 @@ public class ChatViewModel: ObservableObject {
         nil
     }
 
-    /// Whether `.voice` messages can be transcribed (on the device, iOS 26 or later).
+    /// Whether `.voice` messages can be transcribed (on iOS 26 or later, or by the app's
+    /// `ChatKit.voiceTranscriber`).
     public var canTranscribeVoice: Bool {
         false
     }

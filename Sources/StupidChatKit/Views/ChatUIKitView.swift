@@ -2591,6 +2591,9 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
                 ]])
             }))
         }
+        if let languages = transcriptionMenu(for: message) {
+            menu.items.append(languages)
+        }
         // A message with a reminder offers Mark as Done in place of Remind Me.
         if let reminders = viewModel.reminders, reminderDates[id] != nil {
             menu.items.append(.action(ChatMessageMenu.Action(title: "Mark as Done", image: UIImage(systemName: "checkmark.circle")) {
@@ -3204,6 +3207,22 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
                 reconfigureTranscript(of: messageId)
             },
         )
+    }
+
+    /// "Transcribe In" the languages of the app's own transcriber, while it has any, for a voice message.
+    private func transcriptionMenu(for message: ChatMessage) -> ChatMessageMenu.Item? {
+        guard viewModel.canTranscribeVoice, !message.isDeleted, !transcribingVoices.contains(message.id),
+              let languages = ChatKit.voiceTranscriber?.languages, !languages.isEmpty,
+              let previewId = message.embeds.lazy.compactMap({ embed -> String? in
+                  if case let .voice(previewId, _, _) = embed { previewId } else { nil }
+              }).first
+        else { return nil }
+        let current = viewModel.transcript(ofMessage: message.id)?.locale
+        return .submenu(title: "Transcribe In", image: UIImage(systemName: "text.bubble"), children: languages.map { language in
+            ChatMessageMenu.Action(title: ChatTranscript.languageName(language), isOn: language.identifier == current) { [weak self] in
+                self?.transcribe(previewId, in: message.id, language: language)
+            }
+        })
     }
 
     private func transcribe(_ previewId: String, in messageId: String, language: Locale?) {

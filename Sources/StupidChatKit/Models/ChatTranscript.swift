@@ -13,6 +13,22 @@ public struct ChatTranscript: Codable, Equatable, Sendable {
         self.text = text
         self.locale = locale
     }
+
+    static func languageName(_ locale: Locale) -> String {
+        Locale.current.localizedString(forIdentifier: locale.identifier) ?? locale.identifier
+    }
+}
+
+/// An app's own transcriber for voice messages, such as one with models it downloads, used before the system's
+/// (`ChatKit.voiceTranscriber`). It should work on the device: chats don't say that audio goes anywhere.
+@MainActor
+public protocol ChatVoiceTranscribing: AnyObject {
+    /// The languages it can transcribe now, in the order to offer them; empty until it has a model. While there are
+    /// any, a voice message's long-press menu offers them under Transcribe In.
+    var languages: [Locale] { get }
+    /// Transcribes the file in `language`, one of `languages`, or in the one it hears when that is `nil`. Returns
+    /// `nil` when what it hears is none of its languages, which leaves the message to the system's transcriber.
+    func transcribe(fileURL: URL, language: Locale?) async throws -> ChatTranscript?
 }
 
 public enum ChatTranscriptionError: Error {
@@ -73,11 +89,7 @@ enum ChatVoiceTranscriber {
         var seen: Set<String> = []
         return (speech + dictation)
             .filter { seen.insert($0.identifier).inserted }
-            .sorted { name($0) < name($1) }
-    }
-
-    static func name(_ locale: Locale) -> String {
-        Locale.current.localizedString(forIdentifier: locale.identifier) ?? locale.identifier
+            .sorted { ChatTranscript.languageName($0) < ChatTranscript.languageName($1) }
     }
 
     /// Tries the languages in order (the user's, or one they chose).

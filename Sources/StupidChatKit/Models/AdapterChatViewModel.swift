@@ -1499,7 +1499,7 @@ public final class AdapterChatViewModel<Adapter: ChatAdapter>: ChatViewModel {
     // MARK: Transcripts
 
     override public var canTranscribeVoice: Bool {
-        if #available(iOS 26, *) { true } else { false }
+        if #available(iOS 26, *) { true } else { ChatKit.voiceTranscriber?.languages.isEmpty == false }
     }
 
     override public func transcript(ofMessage messageId: String) -> ChatTranscript? {
@@ -1525,7 +1525,16 @@ public final class AdapterChatViewModel<Adapter: ChatAdapter>: ChatViewModel {
 
     private func transcribe(_ previewId: String, language: Locale?) async throws -> ChatTranscript {
         guard let url = await audioPreviewURL(for: previewId) else { throw ChatTranscriptionError.audioUnavailable }
-        guard #available(iOS 26, *) else { throw ChatTranscriptionError.unavailable }
+        if let transcriber = ChatKit.voiceTranscriber {
+            let known = transcriber.languages
+            let isKnown = language.map { language in known.contains { $0.identifier == language.identifier } } ?? !known.isEmpty
+            if isKnown, let transcript = try await transcriber.transcribe(fileURL: url, language: language) {
+                return transcript
+            }
+        }
+        guard #available(iOS 26, *) else {
+            throw ChatKit.voiceTranscriber == nil ? ChatTranscriptionError.unavailable : .notUnderstood
+        }
         let languages = language.map { [$0] } ?? ChatKit.transcriptionLanguages()
         return try await ChatVoiceTranscriber.transcribe(fileURL: url, languages: languages)
     }

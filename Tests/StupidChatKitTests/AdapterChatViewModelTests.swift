@@ -1439,6 +1439,29 @@ final class AdapterChatViewModelTests: XCTestCase {
         XCTAssertEqual(error as? ChatTranscriptionError, .audioUnavailable)
     }
 
+    func testTheAppsTranscriberIsUsedForItsLanguagesAndItsTranscriptKept() async throws {
+        let transcriber = FakeTranscriber()
+        ChatKit.voiceTranscriber = transcriber
+        defer { ChatKit.voiceTranscriber = nil }
+        let chat = makeChat(FakeTranscriptAdapter())
+        XCTAssertTrue(chat.canTranscribeVoice)
+
+        let chosen = try await chat.transcribeVoice("voice", ofMessage: "1", language: Locale(identifier: "af"))
+        XCTAssertEqual(chosen, ChatTranscript(text: "Hallo", locale: "af"))
+        XCTAssertEqual(chat.transcript(ofMessage: "1"), chosen)
+        _ = try await chat.transcribeVoice("voice", ofMessage: "2", language: nil)
+        XCTAssertEqual(transcriber.asked, ["af", nil])
+    }
+
+    func testALanguageTheAppsTranscriberLacksGoesToTheSystem() async {
+        let transcriber = FakeTranscriber()
+        ChatKit.voiceTranscriber = transcriber
+        defer { ChatKit.voiceTranscriber = nil }
+        // The system's fails here (there is no such file); the app's must not have been asked.
+        _ = try? await makeChat(FakeTranscriptAdapter()).transcribeVoice("voice", ofMessage: "1", language: Locale(identifier: "de_DE"))
+        XCTAssertEqual(transcriber.asked, [])
+    }
+
     private func makeStore() throws -> ChatStore {
         if let store {
             return store
@@ -1490,6 +1513,23 @@ private func message(_ id: Int, own: Bool = false) -> ChatMessage {
 
 private func said(_ id: Int, _ text: String) -> ChatMessage {
     ChatMessage(id: "\(id)", sender: ChatUser(id: "ada", name: "Ada", avatarURL: nil), timestamp: Date(timeIntervalSince1970: Double(id)), text: text, isOwn: false)
+}
+
+@MainActor
+private final class FakeTranscriber: ChatVoiceTranscribing {
+    let languages = [Locale(identifier: "af")]
+    private(set) var asked: [String?] = []
+
+    func transcribe(fileURL _: URL, language: Locale?) async throws -> ChatTranscript? {
+        asked.append(language?.identifier)
+        return ChatTranscript(text: "Hallo", locale: "af")
+    }
+}
+
+private final class FakeTranscriptAdapter: FakeAdapter, ChatAudioPreviewing {
+    func audioPreviewURL(for _: String) async -> URL? {
+        URL(fileURLWithPath: "/nonexistent.ogg")
+    }
 }
 
 /// Read position is a message id, like Telegram's. The fake's network holds `catalog`: each newest fetch returns

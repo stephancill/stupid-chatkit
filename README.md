@@ -120,6 +120,9 @@ ChatKit.resolveLink = { url in MyPosts.embed(for: url) }
 ChatKit.openPostMedia = { post, index in MyMediaViewer.present(post, at: index) }
 // The languages voice messages are transcribed in, most likely first (default: the user's preferred languages).
 ChatKit.transcriptionLanguages = { [Locale(identifier: "en-ZA"), Locale(identifier: "de-DE")] }
+// Your own on-device transcriber (`ChatVoiceTranscribing`), tried before the system's and offered under Transcribe In
+// when a voice message is long-pressed; also makes voice messages transcribable before iOS 26.
+ChatKit.voiceTranscriber = MyTranscriber.shared
 // Open a chat's photos and videos in your own viewer, paging through the chat's others (and older ones as they load).
 ChatKit.openChatMedia = { gallery in MyMediaViewer.present(gallery) }
 // Where history is kept; the default is in Application Support. Share one with an extension through an App Group.
