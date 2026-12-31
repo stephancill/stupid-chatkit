@@ -3190,7 +3190,9 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
     }
 
     private func confirmDelete(_ id: String) {
-        let alert = UIAlertController(title: "Delete Message?", message: "This deletes the message for everyone in the chat.", preferredStyle: .alert)
+        // A message the adapter still shows as sending, such as one waiting for an assistant, never arrives.
+        let waiting = messagesById[id]?.isSending == true
+        let alert = UIAlertController(title: "Delete Message?", message: waiting ? "It won't be sent." : "This deletes the message for everyone in the chat.", preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
         alert.addAction(UIAlertAction(title: "Delete Message", style: .destructive) { [weak self] _ in
             guard let self, let message = messagesById[id] else { return }

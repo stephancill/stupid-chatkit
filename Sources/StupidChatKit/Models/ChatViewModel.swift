@@ -1419,9 +1419,11 @@ public class ChatViewModel: ObservableObject {
         false
     }
 
-    /// Whether the Delete action is offered for the message.
+    /// Whether the Delete action is offered for the message: also one the adapter shows as sending, such as a message
+    /// waiting for an assistant, but not the framework's own sending copies, whose ids the adapter doesn't know.
     public func canDelete(_ message: ChatMessage) -> Bool {
-        message.isOwn && message.isUserMessage && !message.isSending && !message.isDeleted && !isReadOnly
+        message.isOwn && message.isUserMessage && (!message.isSending || history.contains { $0.id == message.id })
+            && !message.isDeleted && !isReadOnly
             && state == .connected && pendingEdits[message.id] == nil && networkAllowsDeleting(message)
     }
 

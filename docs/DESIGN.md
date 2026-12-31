@@ -122,6 +122,8 @@ An edit that leaves the text as it was saves nothing, unless the adapter says so
 
 An adapter that adopts `ChatForking` offers Fork beside Edit on the user's messages: the message's text goes in the composer as with an edit (`editingMessage` with `isForking`, headed "Fork to New Chat"), and sending hands it to the adapter, which starts another chat with this one's history up to the message; the app opens it. This chat shows nothing new and its composer gets back what was being written. A failure puts the text back.
 
+Delete (`ChatDeleting`) is offered on the user's messages the adapter allows, also one it shows as sending, such as a message waiting for an assistant (its confirmation then says it won't be sent), but not on the framework's own sending copies.
+
 An adapter that adopts `ChatMessageActing` adds items of its own to a message's long-press menu, before Edit, such as sending a waiting message at once. They are offered on any message in the adapter's history, also one it shows as sending, but not on the framework's own sending copies, whose ids the adapter doesn't know.
 
 ## Stickers

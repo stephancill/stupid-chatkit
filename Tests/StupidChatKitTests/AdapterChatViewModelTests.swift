@@ -1327,6 +1327,17 @@ final class AdapterChatViewModelTests: XCTestCase {
         chat.disconnect()
     }
 
+    func testAMessageTheAdapterShowsAsSendingCanBeDeleted() async {
+        let adapter = FakeDeletingAdapter()
+        let waiting = sending(2)
+        adapter.pages = [[message(1), waiting]]
+        let chat = makeChat(adapter)
+        await chat.connect()
+        XCTAssertTrue(chat.canDelete(waiting))
+        XCTAssertFalse(chat.canDelete(sending(3)), "not in the adapter's history")
+        chat.disconnect()
+    }
+
     func testAFailedDeleteKeepsTheMessage() async {
         let adapter = FakeDeletingAdapter()
         adapter.pages = [[message(2, own: true)]]
@@ -1533,6 +1544,10 @@ final class AdapterChatViewModelTests: XCTestCase {
 
 private func message(_ id: Int, own: Bool = false) -> ChatMessage {
     ChatMessage(id: "\(id)", sender: ChatUser(id: own ? "you" : "ada", name: own ? "You" : "Ada", avatarURL: nil), timestamp: Date(timeIntervalSince1970: Double(id)), text: "Message \(id)", isOwn: own)
+}
+
+private func sending(_ id: Int) -> ChatMessage {
+    ChatMessage(id: "\(id)", sender: ChatUser(id: "you", name: "You", avatarURL: nil), timestamp: Date(timeIntervalSince1970: Double(id)), text: "Message \(id)", isOwn: true, isSending: true)
 }
 
 private func said(_ id: Int, _ text: String) -> ChatMessage {
