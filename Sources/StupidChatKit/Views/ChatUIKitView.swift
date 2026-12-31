@@ -195,6 +195,7 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
     private let textView = ChatComposerTextView()
     private let placeholderLabel = UILabel()
     private let sendButton = UIButton(configuration: .plain())
+    private var sendMenuActions: [ChatSendAction] = []
     /// Swaps the keyboard for the sticker panel and back, where the network sends stickers.
     private let stickerButton = UIButton(configuration: .plain())
     private var stickerPanel: ChatStickerPanel?
@@ -1250,6 +1251,7 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
         }
         voiceButton.isEnabled = !isReadOnly
         sendButton.isEnabled = showsStop || (!isSending && !isReadOnly && hasContent)
+        refreshSendMenu()
         sendButton.configuration?.showsActivityIndicator = isSending && !showsStop
         view.setNeedsLayout()
     }
@@ -1388,7 +1390,28 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
         isBusy && editingMessage == nil && !hasContent
     }
 
-    private func send() {
+    /// Holding the send button offers the adapter's other ways to send (`ChatSendActing`), while it sends rather than
+    /// stops or saves an edit.
+    private func refreshSendMenu() {
+        let actions = showsStop || editingMessage != nil || !hasContent ? [] : viewModel.sendActions
+        guard actions != sendMenuActions else { return }
+        sendMenuActions = actions
+        sendButton.menu = actions.isEmpty ? nil : UIMenu(children: actions.map { action in
+            UIAction(title: action.title, image: action.systemImage.flatMap { UIImage(systemName: $0) }) { [weak self] _ in
+                self?.choose(action)
+            }
+        })
+    }
+
+    private func choose(_ action: ChatSendAction) {
+        guard action.asksForDate else { return send(with: ChatSendChoice(action: action)) }
+        let picker = ChatSendDatePicker(title: action.title) { [weak self] date in
+            self?.send(with: ChatSendChoice(action: action, date: date))
+        }
+        present(UINavigationController(rootViewController: picker), animated: true)
+    }
+
+    private func send(with choice: ChatSendChoice? = nil) {
         if editingMessage == nil, !sendButton.isHidden {
             let circle = sendButton.imageView.map { $0.convert($0.bounds, to: view) } ?? sendButton.convert(sendButton.bounds, to: view)
             let side = min(circle.width, circle.height)
@@ -1397,7 +1420,11 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
             sendButton.alpha = 0
         }
         Task {
-            await viewModel.send()
+            if let choice {
+                await viewModel.send(with: choice)
+            } else {
+                await viewModel.send()
+            }
             // Nothing new to show (a failure, or a send that posts nothing): bring the button back.
             if sendFlightOrigin != nil {
                 sendFlightOrigin = nil
@@ -3585,5 +3612,46 @@ extension ChatViewController: UIGestureRecognizerDelegate {
     /// The tap that brings the keyboard back alongside the text view's own.
     func gestureRecognizer(_: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith _: UIGestureRecognizer) -> Bool {
         true
+    }
+}
+
+/// Picks when a message goes, for a send action that `asksForDate`: a date and time from a minute from now.
+private final class ChatSendDatePicker: UIViewController {
+    private let picker = UIDatePicker()
+    private let onPick: (Date) -> Void
+
+    init(title: String, onPick: @escaping (Date) -> Void) {
+        self.onPick = onPick
+        super.init(nibName: nil, bundle: nil)
+        self.title = title
+    }
+
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        picker.datePickerMode = .dateAndTime
+        picker.preferredDatePickerStyle = .inline
+        picker.minimumDate = Date().addingTimeInterval(60)
+        picker.date = Date().addingTimeInterval(60 * 60)
+        picker.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(picker)
+        NSLayoutConstraint.activate([
+            picker.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            picker.leadingAnchor.constraint(equalTo: view.layoutMarginsGuide.leadingAnchor),
+            picker.trailingAnchor.constraint(equalTo: view.layoutMarginsGuide.trailingAnchor),
+        ])
+        navigationItem.leftBarButtonItem = UIBarButtonItem(systemItem: .cancel, primaryAction: UIAction { [weak self] _ in
+            self?.dismiss(animated: true)
+        })
+        navigationItem.rightBarButtonItem = UIBarButtonItem(title: "Send", primaryAction: UIAction { [weak self] _ in
+            guard let self else { return }
+            let date = picker.date
+            dismiss(animated: true) { [onPick] in onPick(date) }
+        })
     }
 }

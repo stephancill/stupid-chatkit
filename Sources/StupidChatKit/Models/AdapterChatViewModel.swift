@@ -274,6 +274,47 @@ public protocol ChatMessageActing: ChatAdapter {
     func perform(_ action: ChatMessageAction, on messageId: String) async throws
 }
 
+/// Other ways to send what's in the composer, offered by holding the send button: sending at once to an assistant
+/// that's busy with earlier messages, sending at a time the user picks, sending silently. Choosing one sends the
+/// message as a tap does (optimistically, with the composer's text and files), through `send(_:with:)` in place of
+/// `send(_:)`. Return `nil` for a message that doesn't join the chat now, such as one scheduled for later: its sending
+/// copy goes away.
+@MainActor
+public protocol ChatSendActing: ChatAdapter {
+    /// Read whenever the composer updates; holding the send button offers them while there's something to send. Empty
+    /// for none.
+    var sendActions: [ChatSendAction] { get }
+    func send(_ message: ChatOutgoing, with choice: ChatSendChoice) async throws -> String?
+}
+
+/// An item of the send button's menu (`ChatSendActing`).
+public struct ChatSendAction: Equatable, Sendable, Identifiable {
+    public var id: String
+    public var title: String
+    public var systemImage: String?
+    /// The framework asks for a date and time in the future before sending, such as for Send Later.
+    public var asksForDate: Bool
+
+    public init(id: String, title: String, systemImage: String? = nil, asksForDate: Bool = false) {
+        self.id = id
+        self.title = title
+        self.systemImage = systemImage
+        self.asksForDate = asksForDate
+    }
+}
+
+/// What the user chose from the send button's menu.
+public struct ChatSendChoice: Equatable, Sendable {
+    public var action: ChatSendAction
+    /// The date and time picked, for an action that `asksForDate`.
+    public var date: Date?
+
+    public init(action: ChatSendAction, date: Date? = nil) {
+        self.action = action
+        self.date = date
+    }
+}
+
 /// An item an adapter adds to a message's long-press menu.
 public struct ChatMessageAction: Equatable, Sendable, Identifiable {
     public var id: String
@@ -593,6 +634,10 @@ public final class AdapterChatViewModel<Adapter: ChatAdapter>: ChatViewModel {
     private var stateSaveTask: Task<Void, Never>?
     /// Voice messages being sent this visit → the recording the composer made, played while it sends.
     private var recordings: [String: ChatVoiceNote] = [:]
+    /// The send button's menu choice for a message in the outbox, by item id; kept while the chat is open, so a message
+    /// that waits for the network across closing the chat goes as a plain send.
+    private var sendChoices: [String: ChatSendChoice] = [:]
+    private var nextSendChoice: ChatSendChoice?
     /// Loaded from the store when first asked for.
     private var transcripts: [String: ChatTranscript]?
     /// From `connect()` until `disconnect()`: the chat is on screen, so messages waiting in the outbox are retried.
@@ -963,6 +1008,18 @@ public final class AdapterChatViewModel<Adapter: ChatAdapter>: ChatViewModel {
         await poll()
     }
 
+    override public var sendActions: [ChatSendAction] {
+        guard editingMessage == nil, forwarding == nil, !isReadOnly else { return [] }
+        return (adapter as? any ChatSendActing)?.sendActions ?? []
+    }
+
+    /// Sends as `send()` does, through the adapter's `send(_:with:)` (`ChatSendActing`). A command goes as usual.
+    override public func send(with choice: ChatSendChoice) async {
+        nextSendChoice = choice
+        defer { nextSendChoice = nil }
+        await send()
+    }
+
     /// Stops the adapter's in-flight work, from the composer's stop button. No-op when the adapter isn't stoppable.
     override public func stopBusyWork() {
         (adapter as? any ChatStoppable)?.stop()
@@ -1065,6 +1122,9 @@ public final class AdapterChatViewModel<Adapter: ChatAdapter>: ChatViewModel {
         let sendsNow = isOpen && !waiting
         var item = ChatOutboxItem(id: "queued-\(UUID().uuidString)", chatKey: chatKey, created: Date(), content: content, isInFlight: sendsNow)
         recordings[item.id] = recording
+        if case .message = content {
+            sendChoices[item.id] = nextSendChoice
+        }
         do {
             try store.enqueue(item)
         } catch {
@@ -1141,8 +1201,14 @@ public final class AdapterChatViewModel<Adapter: ChatAdapter>: ChatViewModel {
         let outcome: SendOutcome
         switch item.content {
         case let .message(text, files, replyToId):
+            let choice = sendChoices[item.id]
             outcome = await sendOptimistically(text: text, attachments: files.map(\.attachment), together: adapter is any ChatAlbumSending, replyToId: replyToId, clearsComposer: clearsComposer, waitsWhenOffline: true) { [weak self, adapter] message in
-                let id = try await adapter.send(message)
+                let id: String? = if let choice, let acting = adapter as? any ChatSendActing {
+                    try await acting.send(message, with: choice)
+                } else {
+                    try await adapter.send(message)
+                }
+                self?.sendChoices[item.id] = nil
                 await self?.afterSend(id)
                 return id
             }

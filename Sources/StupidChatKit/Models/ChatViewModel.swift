@@ -1092,6 +1092,13 @@ public class ChatViewModel: ObservableObject {
     /// Sends a sticker optimistically, as a reply when one is being written.
     public func send(sticker _: ChatSticker) async {}
 
+    /// Other ways to send, offered by holding the send button (`ChatSendActing`); networks that have some override this.
+    public var sendActions: [ChatSendAction] {
+        []
+    }
+
+    public func send(with _: ChatSendChoice) async {}
+
     /// Stops the work behind `isBusy`, from the composer's stop button; adapters that support stopping override this.
     public func stopBusyWork() {}
 

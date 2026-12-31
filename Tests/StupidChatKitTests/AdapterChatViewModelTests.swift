@@ -1040,6 +1040,30 @@ final class AdapterChatViewModelTests: XCTestCase {
         chat.disconnect()
     }
 
+    func testASendActionSendsThroughTheAdapterWithTheChoice() async {
+        let adapter = FakeSendActingAdapter()
+        adapter.pages = [[message(1)]]
+        let chat = makeChat(adapter)
+        await chat.connect()
+        XCTAssertEqual(chat.sendActions.map(\.id), ["now", "later"])
+        XCTAssertTrue(makeChat(FakeAdapter()).sendActions.isEmpty)
+        chat.draft = "Now"
+        await chat.send(with: ChatSendChoice(action: adapter.sendActions[0]))
+        let date = Date(timeIntervalSince1970: 2_000_000_000)
+        chat.draft = "Later"
+        await chat.send(with: ChatSendChoice(action: adapter.sendActions[1], date: date))
+        chat.draft = "Plain"
+        await chat.send()
+        XCTAssertEqual(adapter.choices.map(\.text), ["Now", "Later"])
+        XCTAssertEqual(adapter.choices.map(\.choice.action.id), ["now", "later"])
+        XCTAssertEqual(adapter.choices.last?.choice.date, date)
+        XCTAssertEqual(adapter.sent.map(\.text), ["Now", "Plain"])
+        XCTAssertFalse(chat.messages.contains { $0.text == "Later" }, "a scheduled message doesn't join the chat")
+        XCTAssertFalse(chat.messages.contains(where: \.isSending))
+        XCTAssertEqual(chat.draft, "")
+        chat.disconnect()
+    }
+
     func testStickersAreOfferedOnlyWhereTheAdapterSendsThem() async throws {
         XCTAssertFalse(makeChat(FakeAdapter()).offersStickers)
         let adapter = FakeStickerAdapter()
@@ -1762,6 +1786,21 @@ private final class FakeWindowingAdapter: FakeAdapter, ChatWindowing, ChatComman
 
     func sendCommand(_ text: String, replyToId _: String?) async throws {
         commands.append(text)
+    }
+}
+
+@MainActor
+private final class FakeSendActingAdapter: FakeAdapter, ChatSendActing {
+    private(set) var choices: [(text: String, choice: ChatSendChoice)] = []
+
+    let sendActions = [
+        ChatSendAction(id: "now", title: "Send Now"),
+        ChatSendAction(id: "later", title: "Send Later", asksForDate: true),
+    ]
+
+    func send(_ message: ChatOutgoing, with choice: ChatSendChoice) async throws -> String? {
+        choices.append((message.text, choice))
+        return choice.date == nil ? try await send(message) : nil
     }
 }
 
