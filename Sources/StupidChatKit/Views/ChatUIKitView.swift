@@ -196,8 +196,6 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
     private let placeholderLabel = UILabel()
     private let sendButton = UIButton(configuration: .plain())
     private var sendMenuActions: [ChatSendAction] = []
-    private lazy var sendHoldGesture = UILongPressGestureRecognizer(target: self, action: #selector(holdSend(_:)))
-    private weak var sendMenu: ChatSendMenu?
     /// Swaps the keyboard for the sticker panel and back, where the network sends stickers.
     private let stickerButton = UIButton(configuration: .plain())
     private var stickerPanel: ChatStickerPanel?
@@ -450,9 +448,6 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
             guard let self else { return }
             if showsStop { viewModel.stopBusyWork() } else { send() }
         }, for: .primaryActionTriggered)
-        sendHoldGesture.minimumPressDuration = 0.35
-        sendHoldGesture.isEnabled = false
-        sendButton.addGestureRecognizer(sendHoldGesture)
 
         var stickerConfiguration = UIButton.Configuration.plain()
         stickerConfiguration.image = Self.stickerButtonImage(showsKeyboard: false)
@@ -1398,27 +1393,14 @@ final class ChatViewController: UIViewController, UITextViewDelegate,
     /// Holding the send button offers the adapter's other ways to send (`ChatSendActing`), while it sends rather than
     /// stops or saves an edit.
     private func refreshSendMenu() {
-        sendMenuActions = showsStop || editingMessage != nil || !hasContent ? [] : viewModel.sendActions
-        sendHoldGesture.isEnabled = !sendMenuActions.isEmpty
-    }
-
-    @objc private func holdSend(_ gesture: UILongPressGestureRecognizer) {
-        switch gesture.state {
-        case .began:
-            guard !sendMenuActions.isEmpty, sendButton.isEnabled else { return }
-            sendMenu?.dismiss()
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-            let menu = ChatSendMenu(actions: sendMenuActions) { [weak self] in self?.choose($0) }
-            menu.show(in: view, over: sendButton.convert(sendButton.bounds, to: view))
-            menu.track(gesture.location(in: menu))
-            sendMenu = menu
-        case .changed:
-            sendMenu?.track(gesture.location(in: sendMenu))
-        case .ended:
-            sendMenu?.release(at: gesture.location(in: sendMenu))
-        default:
-            break
-        }
+        let actions = showsStop || editingMessage != nil || !hasContent ? [] : viewModel.sendActions
+        guard actions != sendMenuActions else { return }
+        sendMenuActions = actions
+        sendButton.menu = actions.isEmpty ? nil : UIMenu(children: actions.map { action in
+            UIAction(title: action.title, image: action.systemImage.flatMap { UIImage(systemName: $0) }) { [weak self] _ in
+                self?.choose(action)
+            }
+        })
     }
 
     private func choose(_ action: ChatSendAction) {
