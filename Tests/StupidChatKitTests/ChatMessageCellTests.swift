@@ -293,7 +293,7 @@ final class ChatMessageCellTests: XCTestCase {
     }
 
     /// Steps' details open and close, and closing the group takes its rows away.
-    func testOpeningAStepGrowsTheCell() throws {
+    func testOpeningAStepGrowsTheCell() {
         let cell = ChatMessageCell(frame: CGRect(x: 0, y: 0, width: 390, height: 44))
         let steps = (0 ..< 3).map { ChatActivity(title: "Step \($0)", systemImage: "brain", detail: String(repeating: "Some detail. ", count: 30)) }
         configureSteps(cell, steps, open: [0])
@@ -305,5 +305,12 @@ final class ChatMessageCellTests: XCTestCase {
         configureSteps(cell, steps, open: [])
         XCTAssertLessThan(fittedHeight(of: cell, width: 390), listed)
         XCTAssertEqual(activityViews(in: cell).first?.stepViews.count, 0)
+    }
+
+    /// In a wide window a bubble stops at a readable width, as in Telegram; on a phone the row's share still decides.
+    func testBubbleWidthIsCappedInWideWindows() {
+        XCTAssertEqual(ChatMessageCell.maxContentWidth(availableWidth: 1400, isOwn: false), ChatMessageCell.maxBubbleWidth - 24)
+        XCTAssertEqual(ChatMessageCell.maxContentWidth(availableWidth: 1400, isOwn: true), ChatMessageCell.maxBubbleWidth - 24)
+        XCTAssertEqual(ChatMessageCell.maxContentWidth(availableWidth: 390, isOwn: true), 390 * 0.8 - 24)
     }
 }

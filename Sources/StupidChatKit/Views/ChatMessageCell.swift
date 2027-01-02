@@ -1023,11 +1023,14 @@ final class ChatMessageCell: ChatListRowView, UIGestureRecognizerDelegate, UICon
 
     // MARK: Width
 
-    /// The widest a bubble may be: 80% of the row, leaving the avatar column (incoming) or a left gutter (own).
-    private static func maxContentWidth(availableWidth: CGFloat, isOwn: Bool) -> CGFloat {
+    /// The widest a bubble may be: 80% of the row, leaving the avatar column (incoming) or a left gutter (own), and
+    /// never wider than `maxBubbleWidth`, so lines stay readable in a wide window, as in Telegram.
+    static func maxContentWidth(availableWidth: CGFloat, isOwn: Bool) -> CGFloat {
         let gutter: CGFloat = isOwn ? 70 : 8 + avatarSize + 6 + 40
-        return min(availableWidth * 0.8, availableWidth - gutter) - 24
+        return min(availableWidth * 0.8, availableWidth - gutter, maxBubbleWidth) - 24
     }
+
+    static let maxBubbleWidth: CGFloat = 480
 
     private static func bubbleWidth(availableWidth: CGFloat, isOwn: Bool, parts: [CGFloat]) -> CGFloat {
         let content = min(parts.max() ?? 0, maxContentWidth(availableWidth: availableWidth, isOwn: isOwn))
